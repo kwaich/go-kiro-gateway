@@ -320,6 +320,7 @@ func TestMessages_Streaming_KiroError(t *testing.T) {
 		t.Fatalf("expected 500, got %d: %s", rr.Code, rr.Body.String())
 	}
 }
+
 // ---------------------------------------------------------------------------
 
 func TestMessages_ModelResolution(t *testing.T) {
@@ -434,5 +435,71 @@ func TestMessages_ClientError(t *testing.T) {
 	json.Unmarshal(rr.Body.Bytes(), &errResp)
 	if errResp["type"] != "error" {
 		t.Errorf("expected type=error, got %v", errResp["type"])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/messages — effort selection
+// ---------------------------------------------------------------------------
+
+// sentEffort returns output_config.effort from the payload the route sent
+// upstream, or "" when absent.
+func sentEffort(t *testing.T, client *mockStreamingClient) string {
+	t.Helper()
+	if client.lastReq == nil {
+		t.Fatal("no request reached the backend")
+	}
+	amf, _ := client.lastReq.Payload["additionalModelRequestFields"].(map[string]any)
+	oc, _ := amf["output_config"].(map[string]any)
+	effort, _ := oc["effort"].(string)
+	return effort
+}
+
+func TestMessages_EffortSelection(t *testing.T) {
+	cases := []struct {
+		name          string
+		extra         string
+		defaultEffort string
+		want          string
+	}{
+		{"output_config wins over budget", `"thinking":{"type":"enabled","budget_tokens":32000},"output_config":{"effort":"low"}`, "", "low"},
+		{"invalid output_config falls back to budget", `"thinking":{"type":"enabled","budget_tokens":10000},"output_config":{"effort":"extreme"}`, "", "medium"},
+		{"budget maps to effort", `"thinking":{"type":"enabled","budget_tokens":16000}`, "", "high"},
+		{"adaptive uses output_config", `"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}`, "", "xhigh"},
+		{"adaptive without output_config uses default", `"thinking":{"type":"adaptive"}`, "medium", "medium"},
+		{"disabled suppresses default", `"thinking":{"type":"disabled"}`, "high", ""},
+		{"no thinking uses default", ``, "high", "high"},
+		{"no thinking and no default sends nothing", ``, "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			client := &mockStreamingClient{statusCode: http.StatusOK}
+			cfg := &config.Config{
+				ProxyAPIKey:              "test-key",
+				DebugMode:                "off",
+				FakeReasoningHandling:    "as_reasoning_content",
+				ToolDescriptionMaxLength: 10000,
+				DefaultEffort:            c.defaultEffort,
+			}
+			srv := newTestServerWithClientAndCfg(t, client, cfg)
+
+			body := `{"model":"claude-sonnet-4","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]`
+			if c.extra != "" {
+				body += "," + c.extra
+			}
+			body += "}"
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+			req.Header.Set("x-api-key", "test-key")
+			req.Header.Set("Content-Type", "application/json")
+			rr := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+			}
+			if got := sentEffort(t, client); got != c.want {
+				t.Errorf("effort = %q, want %q", got, c.want)
+			}
+		})
 	}
 }

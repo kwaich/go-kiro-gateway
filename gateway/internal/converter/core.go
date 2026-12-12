@@ -288,11 +288,15 @@ func BuildKiroPayload(opts BuildKiroPayloadOptions) (*KiroPayloadResult, error) 
 // there; anything inside conversationState is ignored upstream.
 func buildAdditionalModelRequestFields(opts BuildKiroPayloadOptions) map[string]any {
 	fields := map[string]any{}
-	if opts.Thinking != nil && opts.Thinking.Type == "enabled" {
+	if opts.Thinking != nil && (opts.Thinking.Type == "enabled" || opts.Thinking.Type == "adaptive") {
 		fields["thinking"] = adaptiveThinking()
 	}
 	effort := opts.Effort
-	if effort == "" && opts.Cfg != nil {
+	// An explicit thinking:disabled from the client (e.g. goose's Off) also
+	// suppresses the configured default effort, which would otherwise force
+	// thinking back on.
+	thinkingDisabled := opts.Thinking != nil && opts.Thinking.Type == "disabled"
+	if effort == "" && opts.Cfg != nil && !thinkingDisabled {
 		effort = opts.Cfg.DefaultEffort
 	}
 	if effort != "" {

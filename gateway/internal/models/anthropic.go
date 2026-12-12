@@ -23,17 +23,24 @@ package models
 // serialize as absent (not zero), preserving the distinction between
 // "not set" and "set to zero".
 type AnthropicMessagesRequest struct {
-	Model       string             `json:"model"`
-	Messages    []AnthropicMessage `json:"messages"`
-	MaxTokens   int                `json:"max_tokens"`
-	System      any                `json:"system,omitempty"` // string | []ContentBlock
-	Stream      bool               `json:"stream,omitempty"`
-	Tools       []AnthropicTool    `json:"tools,omitempty"`
-	ToolChoice  any                `json:"tool_choice,omitempty"` // {"type":"auto"} | {"type":"any"} | {"type":"tool","name":"..."}
-	Temperature *float64           `json:"temperature,omitempty"`
-	TopP        *float64           `json:"top_p,omitempty"`
-	TopK        *int               `json:"top_k,omitempty"`
-	Thinking    *ThinkingConfig    `json:"thinking,omitempty"`
+	Model        string             `json:"model"`
+	Messages     []AnthropicMessage `json:"messages"`
+	MaxTokens    int                `json:"max_tokens"`
+	System       any                `json:"system,omitempty"` // string | []ContentBlock
+	Stream       bool               `json:"stream,omitempty"`
+	Tools        []AnthropicTool    `json:"tools,omitempty"`
+	ToolChoice   any                `json:"tool_choice,omitempty"` // {"type":"auto"} | {"type":"any"} | {"type":"tool","name":"..."}
+	Temperature  *float64           `json:"temperature,omitempty"`
+	TopP         *float64           `json:"top_p,omitempty"`
+	TopK         *int               `json:"top_k,omitempty"`
+	Thinking     *ThinkingConfig    `json:"thinking,omitempty"`
+	OutputConfig *OutputConfig      `json:"output_config,omitempty"`
+}
+
+// OutputConfig carries the Anthropic output_config.effort setting used with
+// adaptive thinking.
+type OutputConfig struct {
+	Effort string `json:"effort,omitempty"`
 }
 
 // ThinkingConfig represents the Anthropic extended thinking configuration.

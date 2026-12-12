@@ -116,6 +116,15 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Clients like goose express effort only as a thinking token budget.
+	// Adaptive-thinking clients send output_config.effort directly, which wins.
+	var effort string
+	if req.OutputConfig != nil && converter.ValidEffort(req.OutputConfig.Effort) {
+		effort = req.OutputConfig.Effort
+	} else if thinkingConfig != nil && thinkingConfig.Type == "enabled" {
+		effort = converter.EffortFromBudgetTokens(thinkingConfig.BudgetTokens)
+	}
+
 	// Pre-validate payload construction (tool-name limits, message shape).
 	// The actual — and possibly history-trimmed — payload is rebuilt inside
 	// completeWithSizeRecovery. These validation errors do not depend on
@@ -129,6 +138,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		ProfileARN:     profileARN,
 		InjectThinking: true,
 		Thinking:       thinkingConfig,
+		Effort:         effort,
 		Cfg:            s.config,
 	}); err != nil {
 		log.Error().Err(err).Msg("Payload build error")
@@ -155,6 +165,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		ProfileARN:     profileARN,
 		InjectThinking: true,
 		Thinking:       thinkingConfig,
+		Effort:         effort,
 		Model:          req.Model,
 		KiroURL:        kiroURL,
 		Stream:         req.Stream,

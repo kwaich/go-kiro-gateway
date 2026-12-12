@@ -1342,3 +1342,69 @@ func TestBuildKiroPayload_NoDefaultEffortSendsNothing(t *testing.T) {
 		t.Errorf("additionalModelRequestFields must be absent when no effort is configured")
 	}
 }
+
+func TestBuildKiroPayload_ThinkingDisabledSuppressesDefaultEffort(t *testing.T) {
+	cfg := testCfg()
+	cfg.FakeReasoningEnabled = false
+	cfg.DefaultEffort = "high"
+
+	result, err := BuildKiroPayload(BuildKiroPayloadOptions{
+		Messages:       []UnifiedMessage{{Role: "user", Content: "hi"}},
+		ModelID:        "claude-sonnet-5.5",
+		ConversationID: "c1",
+		Thinking:       &ThinkingConfig{Type: "disabled"},
+		Cfg:            cfg,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, ok := result.Payload["additionalModelRequestFields"]; ok {
+		t.Errorf("thinking:disabled must not receive the default effort: %v", result.Payload["additionalModelRequestFields"])
+	}
+}
+
+func TestBuildKiroPayload_ExplicitEffortWinsOverDefault(t *testing.T) {
+	cfg := testCfg()
+	cfg.FakeReasoningEnabled = false
+	cfg.DefaultEffort = "high"
+
+	result, err := BuildKiroPayload(BuildKiroPayloadOptions{
+		Messages:       []UnifiedMessage{{Role: "user", Content: "hi"}},
+		ModelID:        "claude-sonnet-5.5",
+		ConversationID: "c1",
+		Thinking:       &ThinkingConfig{Type: "enabled", BudgetTokens: 4000},
+		Effort:         "low",
+		Cfg:            cfg,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	amf := result.Payload["additionalModelRequestFields"].(map[string]any)
+	if got := amf["output_config"].(map[string]any)["effort"]; got != "low" {
+		t.Errorf("effort = %v, want low", got)
+	}
+}
+
+func TestBuildKiroPayload_AdaptiveThinkingEnablesNativeThinking(t *testing.T) {
+	cfg := testCfg()
+	cfg.FakeReasoningEnabled = false
+
+	result, err := BuildKiroPayload(BuildKiroPayloadOptions{
+		Messages:       []UnifiedMessage{{Role: "user", Content: "hi"}},
+		ModelID:        "claude-sonnet-5.5",
+		ConversationID: "c1",
+		Thinking:       &ThinkingConfig{Type: "adaptive"},
+		Effort:         "medium",
+		Cfg:            cfg,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	amf := result.Payload["additionalModelRequestFields"].(map[string]any)
+	if amf["thinking"].(map[string]any)["type"] != "adaptive" {
+		t.Errorf("thinking = %v, want adaptive", amf["thinking"])
+	}
+	if amf["output_config"].(map[string]any)["effort"] != "medium" {
+		t.Errorf("output_config = %v, want effort=medium", amf["output_config"])
+	}
+}

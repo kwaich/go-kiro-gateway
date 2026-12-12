@@ -969,3 +969,20 @@ func TestBuildAnthropicKiroPayload_ToolNameValidation(t *testing.T) {
 		t.Fatalf("error should mention 64 characters: %v", err)
 	}
 }
+
+func TestEffortFromBudgetTokens(t *testing.T) {
+	cases := []struct {
+		budget int
+		want   string
+	}{
+		{-1, ""}, {0, ""}, {1024, "low"}, {4000, "low"}, {7999, "low"},
+		{8000, "medium"}, {10000, "medium"}, {12999, "medium"},
+		{13000, "high"}, {16000, "high"}, {23999, "high"},
+		{24000, "max"}, {32000, "max"}, {200000, "max"},
+	}
+	for _, c := range cases {
+		if got := EffortFromBudgetTokens(c.budget); got != c.want {
+			t.Errorf("EffortFromBudgetTokens(%d) = %q, want %q", c.budget, got, c.want)
+		}
+	}
+}

@@ -442,3 +442,32 @@ func BuildAnthropicKiroPayload(
 		Cfg:            cfg,
 	})
 }
+
+// EffortFromBudgetTokens maps an Anthropic thinking.budget_tokens value to the
+// native effort level Kiro accepts. Goose's engine for budget-based models
+// sends only a token budget (Low 4000, Medium 10000, High 16000, Max 32000),
+// so the budget is the sole effort signal. A zero or negative budget returns
+// "" (no opinion).
+func EffortFromBudgetTokens(budget int) string {
+	switch {
+	case budget <= 0:
+		return ""
+	case budget < 8000:
+		return "low"
+	case budget < 13000:
+		return "medium"
+	case budget < 24000:
+		return "high"
+	default:
+		return "max"
+	}
+}
+
+// ValidEffort reports whether e is an effort level Kiro accepts.
+func ValidEffort(e string) bool {
+	switch e {
+	case "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	return false
+}

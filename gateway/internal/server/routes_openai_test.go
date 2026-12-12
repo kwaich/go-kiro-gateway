@@ -35,9 +35,11 @@ type mockStreamingClient struct {
 	statusCode int
 	body       string
 	err        error
+	lastReq    *backendpkg.Request
 }
 
-func (m *mockStreamingClient) Complete(_ context.Context, _ *backendpkg.Request) (<-chan streaming.KiroEvent, error) {
+func (m *mockStreamingClient) Complete(_ context.Context, req *backendpkg.Request) (<-chan streaming.KiroEvent, error) {
+	m.lastReq = req
 	if m.err != nil {
 		return nil, m.err
 	}
