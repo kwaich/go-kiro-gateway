@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -938,5 +939,63 @@ func TestRequestWithRetry_MixedErrors(t *testing.T) {
 	}
 	if got := requestCount.Load(); got != 3 {
 		t.Errorf("expected 3 requests, got %d", got)
+	}
+}
+
+func TestNewKiroClient_StreamingHTTP2OverTLS(t *testing.T) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	pool := ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	cfg := testConfig()
+
+	kc := NewKiroClient(testAuthManager(), cfg).(*kiroHTTPClient)
+	streamingTransport, ok := kc.streamingClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("streaming client Transport type = %T, want *http.Transport", kc.streamingClient.Transport)
+	}
+	if !streamingTransport.ForceAttemptHTTP2 {
+		t.Fatal("streamingTransport.ForceAttemptHTTP2 = false, want true")
+	}
+	if streamingTransport.TLSClientConfig != nil {
+		t.Fatalf("streamingTransport.TLSClientConfig = %v, want nil initially", streamingTransport.TLSClientConfig)
+	}
+
+	streamingTransport.TLSClientConfig = &tls.Config{RootCAs: pool}
+	resp, err := kc.RequestWithRetry(context.Background(), http.MethodPost, ts.URL, map[string]string{"ok": "1"}, true)
+	if err != nil {
+		t.Fatalf("streaming HTTP/2 TLS request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if resp.ProtoMajor != 2 {
+		t.Errorf("ProtoMajor = %d (%s), want 2", resp.ProtoMajor, resp.Proto)
+	}
+
+	// Verify cloning BuildTransport(cfg) also preserves HTTP/2 negotiation.
+	cloned := BuildTransport(cfg).Clone()
+	cloned.DisableKeepAlives = true
+	cloned.TLSClientConfig = &tls.Config{RootCAs: pool}
+	clonedClient := &http.Client{Transport: cloned}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL, strings.NewReader(`{"ok":"1"}`))
+	if err != nil {
+		t.Fatalf("failed to build request: %v", err)
+	}
+	cresp, err := clonedClient.Do(req)
+	if err != nil {
+		t.Fatalf("cloned transport HTTP/2 TLS request failed: %v", err)
+	}
+	cresp.Body.Close()
+	if cresp.StatusCode != http.StatusOK {
+		t.Errorf("cloned status = %d, want %d", cresp.StatusCode, http.StatusOK)
+	}
+	if cresp.ProtoMajor != 2 {
+		t.Errorf("cloned ProtoMajor = %d (%s), want 2", cresp.ProtoMajor, cresp.Proto)
 	}
 }

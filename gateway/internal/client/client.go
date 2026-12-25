@@ -59,7 +59,7 @@ func NewKiroClient(authMgr auth.AuthManager, cfg *config.Config) KiroClient {
 		Timeout:   300 * time.Second,
 	}
 
-	streamingTransport := transport.Clone()
+	streamingTransport := buildTransport(cfg)
 	streamingTransport.DisableKeepAlives = true
 	streamingClient := &http.Client{
 		Transport: streamingTransport,
@@ -261,6 +261,7 @@ func buildTransport(cfg *config.Config) *http.Transport {
 		MaxIdleConnsPerHost: 10,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   true,
 	}
 
 	if cfg.VPNProxyURL != "" {
