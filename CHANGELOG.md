@@ -9,13 +9,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version
 ## [Unreleased]
 
 ### Added
+- Native extended thinking and effort via top-level `additionalModelRequestFields`: accepts OpenAI `reasoning_effort`, Anthropic `output_config.effort`, `thinking.type: "adaptive"`, and effort derived from `thinking.budget_tokens` (`thinking.type: "disabled"` suppresses defaults)
+- `KIRO_DEFAULT_EFFORT` configuration option (`low`, `medium`, `high`, `xhigh`, `max`) to apply a default native effort when clients omit one
 - `POST /v1/web_search`, which searches with Kiro web search (HTTP backend only)
 - OpenCode plugin `plugins/opencode-kiro-websearch` that makes OpenCode's `websearch` tool use that route
+- 32 MiB inbound request body limit (returning HTTP 413 when exceeded), enforced ahead of debug middleware
+
+### Changed
+- Protect all `/v1/*` routes by default with Bearer auth, fail closed when `PROXY_API_KEY` is empty, use constant-time key comparison, and trim `x-api-key` whitespace
+- Use `EncodeOrdinary` with UTF-8-safe chunking and a bounded token count cache; precompute per-message costs for O(N) history trimming and skip disabled debug body buffering
+- Reuse a dedicated streaming HTTP transport, marshal retry payloads once, cap error drain reads at 4 KiB, bound `truncation.State` caches (1024 entries each), and release request buffers early
+- Update `README.md` (fixes broken anchors, ACP details, HTTP 501 for disabled `/v1/responses`, Claude Code JSON example, plugins, native thinking/effort, and env var docs) and sync root and `gateway/` `.env.example` files (fixing `FAKE_REASONING` default and adding missing options)
 
 ### Fixed
+- Send current `KiroIDE` version headers so upstream requests are not rejected as unsupported
+- Preserve HTTP/2 on the streaming transport (`ForceAttemptHTTP2: true`)
+- Surface `CONTENT_FILTERED` refusals as errors instead of empty HTTP 200 responses
+- Parse `{"name", "stop": true}` frames as tool stops instead of duplicate tool starts
 - Preserve full `Write` tool inputs in Kiro conversation history instead of replacing file content with a synthetic `File written` message
 - Stream tool-call arguments incrementally in bounded SSE deltas for both OpenAI and Anthropic clients, including large file writes
 - Treat tool-call activity as the first streamed token so long-running writes do not trigger a false first-token timeout
+- Fix token accounting, input-token budgeting (`min(ratio * maxInputTokens, maxInputTokens - reserveTokens)`), hidden model cache alias lookups, and auth token lifecycle/region validation (including deduplicating concurrent 401/403 refreshes)
+- Guard HTTP and ACP backend event sends on `ctx.Done()`, delete ACP notification channels before bounded `sessionCancel`, and fix the `ctx.Done`/`promptDone` select race
 
 ---
 

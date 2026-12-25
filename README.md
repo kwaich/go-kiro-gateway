@@ -11,7 +11,7 @@
 
 *Use LLM models from Kiro with Claude Code, OpenCode, Codex app, Cursor, Pi, Crush, Obsidian, OpenAI SDK, LangChain, and any other OpenAI or Anthropic compatible tools and services.*
 
-[Models](#-supported-models) • [Features](#-features) • [Quick Start](#-quick-start) • [Configuration](#-configuration) • [ACP Mode](#-acp-mode-kiro-cli-backend)
+[Models](#supported-models) • [Features](#-features) • [Quick Start](#quick-start) • [Configuration](#configuration) • [ACP Mode](#-acp-mode-kiro-cli-backend) • [Plugins](#plugins)
 
 ## Kiro Connectivity Options
 
@@ -52,11 +52,12 @@ This project is not affiliated with, endorsed by, or sponsored by Amazon Web Ser
 | **OpenAI-compatible API** | Works with any OpenAI-compatible tool |
 | **Anthropic-compatible API** | Native `/v1/messages` endpoint |
 | **VPN/Proxy Support** | HTTP/SOCKS5 proxy for restricted networks |
-| **Extended Thinking** | Enhanced reasoning and thinking handling |
+| **Extended Thinking & Effort** | Native adaptive thinking (`reasoning_effort` / `output_config.effort` / `KIRO_DEFAULT_EFFORT`) plus optional tag-based reasoning |
+| **Web Search** | `POST /v1/web_search` via Kiro's MCP endpoint (HTTP backend only) |
 | **Vision Support** | Send images to a model |
 | **Tool Calling** | Supports function calls |
 | **Full message history** | Passes complete conversation context |
-| **Payload size management** | Streams large tool inputs in bounded deltas and caps oversized tool results |
+| **Payload size management** | 32 MiB inbound body cap, bounded tool-call streaming deltas, per-result caps, and input-token budgeting with retry recovery |
 | **Streaming** | Full SSE streaming support |
 | **Retry Logic** | Automatic retries on errors (403, 429, 5xx) |
 | **Extended model list** | Including versioned models |
@@ -121,7 +122,7 @@ cd go-kiro-gateway/gateway
 make build
 
 # Or build directly:
-# go build -o kiro-gateway ./cmd/gateway
+# go build -o go-kiro-gateway ./cmd/gateway
 
 # Configure (see Configuration section)
 cp ../.env.example ../.env
@@ -315,6 +316,9 @@ BACKEND_MODE=acp
 # Optional: pass a specific --agent name to kiro-cli acp
 # ACP_AGENT=""
 
+# Optional: max idle kiro-cli sessions kept warm per model (0 disables reuse)
+# ACP_MAX_IDLE_SESSIONS=8
+
 # Still required: protect your gateway with a password
 PROXY_API_KEY="my-super-secret-password-123"
 ```
@@ -325,9 +329,9 @@ Credential fields (`KIRO_CREDS_FILE`, `REFRESH_TOKEN`, `KIRO_CLI_DB_FILE`, `PROF
 
 When `BACKEND_MODE=acp` the gateway:
 1. Locates `kiro-cli` (via `KIRO_CLI_PATH` or your system `PATH`)
-2. Spawns `kiro-cli acp` as a subprocess at startup
+2. Spawns `kiro-cli acp -a` as a subprocess at startup
 3. Performs the ACP `initialize` handshake
-4. For each incoming chat completion request, creates a new ACP session (`session/new`), selects the requested model via kiro-cli's `/model` slash command (kiro-cli has no `session/set_model` method), sends the prompt (`session/prompt`), and streams `agent_message_chunk` updates back to the client as SSE until the prompt response returns with a `stopReason`
+4. For each incoming chat completion request, checks out an idle session from the per-model pool (clearing it with `/clear`) or creates a new ACP session (`session/new`) and selects the requested model via kiro-cli's `/model` slash command (kiro-cli has no `session/set_model` method), sends the prompt (`session/prompt`), and streams `agent_message_chunk` updates back to the client as SSE until the prompt response returns with a `stopReason`
 5. Terminates the subprocess on graceful shutdown
 
 > **kiro-cli 2.8.x compatibility (issue #21):** The ACP backend speaks Agent Client Protocol **v1** — `initialize` sends an integer `protocolVersion: 1`, `session/new` includes the required `cwd` and `mcpServers` fields, prompts are sent in the `prompt` field, and streamed updates arrive as `session/update` notifications keyed by `sessionUpdate`. Earlier builds used a guessed protocol shape, which caused `session/new` to be accepted but the subprocess to exit silently with no response. If you see that symptom, make sure you're on a build that includes this fix.
@@ -344,7 +348,8 @@ When `BACKEND_MODE=acp` the gateway:
 | **Auth management** | Gateway refreshes tokens automatically | Managed by kiro-cli |
 | **kiro-cli required** | No | Yes |
 | **Retry logic** | Full (403 refresh, 429 backoff, 5xx backoff) | Basic (session-level) |
-| **Model listing** | From Kiro API at startup | Same (cached from startup) |
+| **Model listing** | From Kiro API at startup (with fallback list) | Static fallback list (skips Kiro API) |
+| **Web search (`/v1/web_search`)** | Yes | No (returns HTTP 501) |
 | **Docker Support** | Yes | No (Container does not have Kiro CLI installed) |
 
 ---
@@ -535,11 +540,13 @@ VPN_PROXY_URL=192.168.1.100:8080
 |----------|--------|-------------|
 | `/` | GET | Health check |
 | `/health` | GET | Detailed health check |
-| `/v1/models` | GET | List available models |
-| `/v1/responses` | POST | OpenAI Responses API (default; set `OPENAI_API_MODE=chat` to disable) |
-| `/v1/web_search` | POST | Kiro web search, `{"query": "..."}` (HTTP backend only). Queries are cut to 200 characters. For OpenCode, see [the plugin](plugins/opencode-kiro-websearch/README.md) |
+| `/v1/models` | GET | List available models (includes `context_window`, `max_output_tokens`, and `capabilities.input` when reported by Kiro) |
+| `/v1/responses` | POST | OpenAI Responses API (default; set `OPENAI_API_MODE=chat` to return HTTP 501) |
+| `/v1/web_search` | POST | Kiro web search, `{"query": "..."}` (HTTP backend only; 20s timeout, queries cut to 200 chars). Returns `{"results": [{"title", "url", "snippet", "publishedDate"?}]}`. For OpenCode, see [the plugin](plugins/opencode-kiro-websearch/README.md) |
 | `/v1/chat/completions` | POST | OpenAI Chat Completions API |
 | `/v1/messages` | POST | Anthropic Messages API |
+
+All `/v1/*` routes require `Authorization: Bearer <PROXY_API_KEY>` (`/v1/messages` also accepts `x-api-key`). Inbound request bodies are capped at 32 MiB (returning HTTP 413 when exceeded).
 
 ---
 
@@ -606,7 +613,7 @@ launchctl unsetenv KIRO_GATEWAY_API_KEY
 If Codex cannot connect:
 
 - **401 Unauthorized** — `KIRO_GATEWAY_API_KEY` does not match the gateway's `PROXY_API_KEY`, or Codex did not inherit it.
-- **404 from `/v1/responses`** — set `OPENAI_API_MODE="responses"` and restart the gateway.
+- **501 from `/v1/responses`** — set `OPENAI_API_MODE="responses"` (or unset it) and restart the gateway.
 - **Connection refused** — confirm the gateway port matches `base_url` and check `/health`.
 - **Model unavailable** — select a compatible model currently returned by `/v1/models`.
 
@@ -621,18 +628,33 @@ export ANTHROPIC_BASE_URL=http://localhost:8000
 export ANTHROPIC_API_KEY=proxy-api-key-from-env-file-here
 ```
 
-## Claude Code (settings.json)
+### Claude Code (settings.json)
 
 Example to insert into your Claude `settings.json` file:
-```
+
+```json
 {
-  ...
   "env": {
     "ANTHROPIC_BASE_URL": "http://localhost:8000",
-    "ANTHROPIC_API_KEY": "proxy-api-key-from-env-file-here",
+    "ANTHROPIC_API_KEY": "proxy-api-key-from-env-file-here"
   }
 }
 ```
+
+## Plugins
+
+- **[`plugins/go-kiro-gateway-models`](plugins/go-kiro-gateway-models)** — Dynamic model-discovery extension for **Pi** and **Oh My Pi**. Reads `GO_KIRO_GATEWAY_URL` (required) and `GO_KIRO_GATEWAY_API_KEY`, fetches `/v1/models`, and registers available models dynamically.
+- **[`plugins/opencode-kiro-websearch`](plugins/opencode-kiro-websearch/README.md)** — OpenCode plugin that backs the `websearch` tool with `POST /v1/web_search` (HTTP backend only, with optional fallback provider).
+
+## Thinking and Effort
+
+The gateway supports native extended thinking and effort through Kiro's top-level `additionalModelRequestFields` field:
+
+- **OpenAI (`/v1/chat/completions`)** — accepts `reasoning_effort` (`low`, `medium`, `high`, `xhigh`, `max`).
+- **Anthropic (`/v1/messages`)** — selects effort in order: valid `output_config.effort`, then a level derived from `thinking.budget_tokens` when `thinking.type` is `enabled` (`<8000` → `low`, `<13000` → `medium`, `<24000` → `high`, `>=24000` → `max`), then `KIRO_DEFAULT_EFFORT`. `thinking.type: "adaptive"` enables native thinking; `thinking.type: "disabled"` suppresses `KIRO_DEFAULT_EFFORT`.
+- **Default effort** — set `KIRO_DEFAULT_EFFORT` to `low`, `medium`, `high`, `xhigh`, or `max` to apply a default when the client omits effort (empty leaves it to the model default). Setting effort also enables native adaptive thinking.
+
+This is separate from tag-based **fake reasoning** (`FAKE_REASONING`, default `true`), which injects `<thinking_mode>` tags into prompts and parses `<thinking>` blocks from responses.
 
 ## Usage Examples
 
@@ -874,6 +896,35 @@ PAYLOAD_SIZE_MAX_RETRIES=2
 ```
 
 > **Note on agent harnesses (e.g. Pi):** the gateway self-limits so it works with any client, but you should also reduce what the harness sends — set a realistic `max_tokens` (input + output must fit the ~200k-token window) and enable the harness's own context compaction / history limit. All Claude models exposed via Kiro report a 200k-token input window, so there is no larger-window escape hatch.
+
+<details>
+<summary>Additional Environment Variables</summary>
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `KIRO_DEFAULT_EFFORT` | `""` | Default native effort level (`low`, `medium`, `high`, `xhigh`, `max`) when client omits it |
+| `OPENAI_API_MODE` | `responses` | OpenAI surface mode: `responses` or `chat` (`chat` makes `/v1/responses` return HTTP 501) |
+| `ACP_MAX_IDLE_SESSIONS` | `8` | Max warm idle `kiro-cli` sessions kept per model (`0` disables reuse) |
+| `FIRST_TOKEN_TIMEOUT` | `30` | Seconds to wait for the first streamed token before retrying |
+| `FIRST_TOKEN_MAX_RETRIES` | `3` | Max retry attempts after first-token timeout |
+| `STREAMING_READ_TIMEOUT` | `300` | Seconds to wait between chunks during an active stream |
+| `FAKE_REASONING` | `true` | Enable tag-injection reasoning mode |
+| `FAKE_REASONING_MAX_TOKENS` | `4000` | `<max_thinking_length>` hint for tag-injection reasoning |
+| `FAKE_REASONING_HANDLING` | `as_reasoning_content` | One of `as_reasoning_content`, `remove`, `pass`, `strip_tags` |
+| `FAKE_REASONING_INITIAL_BUFFER_SIZE` | `20` | Characters buffered before detecting thinking tags |
+| `FAKE_REASONING_OPEN_TAGS` | `<thinking>,<think>,<reasoning>,<thought>` | Comma-separated opening tags for thinking blocks |
+| `TRUNCATION_RECOVERY` | `true` | Notify the model when upstream truncates a large response |
+| `TOOL_DESCRIPTION_MAX_LENGTH` | `10000` | Move longer tool descriptions into the system prompt |
+| `MODEL_CACHE_TTL` | `3600` | Model cache TTL in seconds |
+| `DEFAULT_MAX_INPUT_TOKENS` | `200000` | Fallback model context window size |
+| `MAX_RETRIES` | `3` | Max retry attempts for transient upstream errors (min `1`) |
+| `BASE_RETRY_DELAY` | `1.0` | Base retry backoff delay in seconds |
+| `TOKEN_REFRESH_THRESHOLD` | `600` | Refresh auth token this many seconds before expiry |
+| `HIDDEN_MODELS` | `{"claude-3.7-sonnet":"CLAUDE_3_7_SONNET_20250219_V1_0"}` | JSON map of hidden display name to internal Kiro model ID |
+| `MODEL_ALIASES` | `{"auto-kiro":"auto"}` | JSON map of alias name to target model ID |
+| `HIDDEN_FROM_LIST` | `auto` | Comma-separated model IDs omitted from `/v1/models` |
+
+</details>
 
 ---
 
