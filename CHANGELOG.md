@@ -8,6 +8,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version
 
 ## [Unreleased]
 
+### Added
+- `POST /v1/web_search`, which searches with Kiro web search (HTTP backend only)
+- OpenCode plugin `plugins/opencode-kiro-websearch` that makes OpenCode's `websearch` tool use that route
+
 ### Fixed
 - Preserve full `Write` tool inputs in Kiro conversation history instead of replacing file content with a synthetic `File written` message
 - Stream tool-call arguments incrementally in bounded SSE deltas for both OpenAI and Anthropic clients, including large file writes

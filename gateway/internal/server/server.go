@@ -122,6 +122,7 @@ func (s *Server) buildRouter() chi.Router {
 	r.Get("/v1/models", s.handleListModels)
 	r.Post("/v1/chat/completions", s.handleChatCompletions)
 	r.Post("/v1/responses", s.handleResponses)
+	r.Post("/v1/web_search", s.handleWebSearch)
 
 	// Anthropic-compatible API routes.
 	r.Post("/v1/messages", s.handleMessages)
