@@ -142,6 +142,22 @@ func fakeKiroCLIMain() {
 				continue
 			}
 
+			if mode == "flood" {
+				for i := 0; i < 100; i++ {
+					sendNotification(os.Stdout, params.SessionID, AgentMessageChunk{
+						SessionUpdate: "agent_message_chunk",
+						Content:       ContentBlock{Type: "text", Text: fmt.Sprintf("chunk-%d", i)},
+					})
+				}
+				// Intentionally hold PromptResponse open until session/cancel arrives.
+				continue
+			}
+
+			if mode == "hold" {
+				// Intentionally send no chunks and hold PromptResponse open.
+				continue
+			}
+
 			// Default: stream updates first, then respond to the prompt request
 			// with a stopReason — the response is the turn-completion signal.
 			sendNotification(os.Stdout, params.SessionID, AgentMessageChunk{
@@ -155,6 +171,7 @@ func fakeKiroCLIMain() {
 			respond(os.Stdout, msg.ID, PromptResponse{StopReason: "end_turn"})
 
 		case "session/cancel":
+			logf("session/cancel")
 			respond(os.Stdout, msg.ID, map[string]any{})
 		}
 	}
@@ -758,4 +775,101 @@ func TestExtractPromptText_EmptyMessages(t *testing.T) {
 	if got != "" {
 		t.Errorf("extractPromptText = %q, want empty", got)
 	}
+}
+
+func TestACPBackend_Complete_CancelCleansUpNotifsAndClosesChannel(t *testing.T) {
+	t.Run("backpressure_full_buffer", func(t *testing.T) {
+		b, logPath, err := startFakeACPBackendOpts(t, "flood", 0)
+		if err != nil {
+			t.Fatalf("startup error: %v", err)
+		}
+		defer b.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		ch, err := b.Complete(ctx, &Request{
+			Payload: map[string]any{"messages": []any{
+				map[string]any{"role": "user", "content": "hi"},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("Complete() error: %v", err)
+		}
+
+		// Wait until events buffer is completely full (blocking sends).
+		deadline := time.Now().Add(2 * time.Second)
+		for len(ch) < cap(ch) && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if len(ch) < cap(ch) {
+			cancel()
+			t.Fatalf("expected events buffer to fill (cap=%d), got len=%d", cap(ch), len(ch))
+		}
+
+		cancel()
+
+		drainDeadline := time.After(2 * time.Second)
+		for {
+			select {
+			case _, ok := <-ch:
+				if !ok {
+					count := 0
+					b.notifs.Range(func(_, _ any) bool {
+						count++
+						return true
+					})
+					if count != 0 {
+						t.Errorf("expected 0 remaining notifs entries after cancel, got %d", count)
+					}
+					if n := countLog(t, logPath, "session/cancel"); n != 1 {
+						t.Errorf("session/cancel count = %d, want 1", n)
+					}
+					return
+				}
+			case <-drainDeadline:
+				t.Fatal("timed out waiting for ACP event channel to close after cancel")
+			}
+		}
+	})
+
+	t.Run("idle_waiting_for_prompt_done", func(t *testing.T) {
+		b, logPath, err := startFakeACPBackendOpts(t, "hold", 0)
+		if err != nil {
+			t.Fatalf("startup error: %v", err)
+		}
+		defer b.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		ch, err := b.Complete(ctx, &Request{
+			Payload: map[string]any{"messages": []any{
+				map[string]any{"role": "user", "content": "hi"},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("Complete() error: %v", err)
+		}
+
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+
+		select {
+		case _, ok := <-ch:
+			if ok {
+				t.Fatal("expected closed channel on idle cancel, got event")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ACP event channel to close on idle cancel")
+		}
+
+		count := 0
+		b.notifs.Range(func(_, _ any) bool {
+			count++
+			return true
+		})
+		if count != 0 {
+			t.Errorf("expected 0 remaining notifs entries after idle cancel, got %d", count)
+		}
+		if n := countLog(t, logPath, "session/cancel"); n != 1 {
+			t.Errorf("session/cancel count = %d, want 1", n)
+		}
+	})
 }

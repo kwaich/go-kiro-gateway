@@ -39,10 +39,22 @@ func (s *Server) handleWebSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	body, err := s.readRequestBody(w, r)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			log.Warn().Int64("limit_bytes", maxBytesErr.Limit).Msg("Request body exceeded limit")
+			fail(http.StatusRequestEntityTooLarge, "Request body too large", "invalid_request_error")
+			return
+		}
+		fail(http.StatusBadRequest, "Failed to read request body", "invalid_request_error")
+		return
+	}
+
 	var req struct {
 		Query string `json:"query"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		fail(http.StatusBadRequest, "Invalid JSON: "+err.Error(), "invalid_request_error")
 		return
 	}

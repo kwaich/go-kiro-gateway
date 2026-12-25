@@ -377,10 +377,16 @@ func parseKiroStreamInternal(ctx context.Context, r io.Reader, opts StreamOption
 		if rr.n > 0 {
 			// Prepend any leftover bytes from the previous chunk so that JSON
 			// events that straddle a read boundary are parsed correctly.
-			var chunk []byte
+			// Reuse leftover's backing array across reads to avoid O(N^2)
+			// reallocation when a single large JSON event spans many reads.
+			var (
+				chunk        []byte
+				usedLeftover bool
+			)
 			if len(leftover) > 0 {
-				chunk = append(leftover, buf[:rr.n]...)
-				leftover = nil
+				leftover = append(leftover, buf[:rr.n]...)
+				chunk = leftover
+				usedLeftover = true
 			} else {
 				chunk = buf[:rr.n]
 			}
@@ -388,9 +394,23 @@ func parseKiroStreamInternal(ctx context.Context, r io.Reader, opts StreamOption
 			// Parse through event stream parser.
 			events, remaining := parser.ParseEventStream(chunk)
 			// Carry forward any bytes that didn't form a complete JSON event.
-			if len(remaining) > 0 {
-				leftover = make([]byte, len(remaining))
-				copy(leftover, remaining)
+			if usedLeftover {
+				if len(remaining) == 0 {
+					if cap(leftover) > 64*1024 {
+						leftover = nil
+					} else {
+						leftover = leftover[:0]
+					}
+				} else if cap(leftover) > 64*1024 && len(remaining) < 8*1024 {
+					shrunk := make([]byte, len(remaining))
+					copy(shrunk, remaining)
+					leftover = shrunk
+				} else {
+					n := copy(leftover, remaining)
+					leftover = leftover[:n]
+				}
+			} else if len(remaining) > 0 {
+				leftover = append(leftover[:0], remaining...)
 			}
 
 			for _, evt := range events {

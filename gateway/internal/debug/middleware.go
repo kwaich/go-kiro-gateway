@@ -16,6 +16,13 @@ var loggedEndpoints = map[string]bool{
 	"/v1/messages":         true,
 }
 
+type errReadCloser struct {
+	err error
+}
+
+func (e *errReadCloser) Read(_ []byte) (int, error) { return 0, e.err }
+func (e *errReadCloser) Close() error               { return nil }
+
 // Middleware returns a chi-compatible middleware that initialises debug
 // logging before the handler runs. It captures the raw request body and
 // wraps the response writer to capture response data.
@@ -41,14 +48,20 @@ func Middleware(dl DebugLogger) func(http.Handler) http.Handler {
 			dl.PrepareNewRequest()
 
 			// Read and log the raw request body, then restore it so
-			// downstream handlers can read it again.
+			// downstream handlers can read it again. If reading fails (for
+			// example, *http.MaxBytesError from an upstream size limit),
+			// discard buffers and propagate the error to the handler.
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				log.Warn().Err(err).Msg("failed to read request body for debug logging")
-			} else if len(body) > 0 {
-				dl.LogRequestBody(body)
+				dl.DiscardBuffers()
+				r.Body = &errReadCloser{err: err}
+			} else {
+				if len(body) > 0 {
+					dl.LogRequestBody(body)
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
 			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
 
 			next.ServeHTTP(w, r)
 		})

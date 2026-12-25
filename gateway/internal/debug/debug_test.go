@@ -2,6 +2,7 @@ package debug
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -443,6 +444,36 @@ func TestMiddleware_NoopSkipsBodyBuffering(t *testing.T) {
 	}
 }
 
+func TestMiddleware_PropagatesMaxBytesErrorAndDiscardsBuffers(t *testing.T) {
+	recorder := &recordingLogger{}
+	mw := Middleware(recorder)
+
+	var downstreamErr error
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, downstreamErr = readAll(r.Body)
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}))
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+strings.Repeat("a", 64)+`"}`))
+	req.Body = http.MaxBytesReader(rr, req.Body, 16)
+	handler.ServeHTTP(rr, req)
+
+	if !recorder.preparedCalled {
+		t.Error("expected PrepareNewRequest to be called")
+	}
+	if !recorder.discardCalled {
+		t.Error("expected DiscardBuffers to be called on read error")
+	}
+	if len(recorder.requestBody) != 0 {
+		t.Errorf("expected no request body to be logged on error, got %q", recorder.requestBody)
+	}
+	var maxBytesErr *http.MaxBytesError
+	if !errors.As(downstreamErr, &maxBytesErr) {
+		t.Errorf("expected *http.MaxBytesError downstream, got %v", downstreamErr)
+	}
+}
+
 // =========================================================================
 // Test helpers
 // =========================================================================
@@ -471,6 +502,7 @@ func readTestFile(t *testing.T, dir, name string) string {
 // recordingLogger is a test double that records calls to DebugLogger methods.
 type recordingLogger struct {
 	preparedCalled bool
+	discardCalled  bool
 	requestBody    []byte
 }
 
@@ -482,7 +514,7 @@ func (r *recordingLogger) LogRawChunk(_ []byte)         {}
 func (r *recordingLogger) LogModifiedChunk(_ []byte)    {}
 func (r *recordingLogger) LogAppMessage(_ string)       {}
 func (r *recordingLogger) FlushOnError(_ int, _ string) {}
-func (r *recordingLogger) DiscardBuffers()              {}
+func (r *recordingLogger) DiscardBuffers()              { r.discardCalled = true }
 
 // readAll reads all bytes from an io.Reader (avoids importing io in tests).
 func readAll(r interface{ Read([]byte) (int, error) }) ([]byte, error) {

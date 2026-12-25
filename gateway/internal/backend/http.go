@@ -47,7 +47,11 @@ func (b *HTTPBackend) Complete(ctx context.Context, req *Request) (<-chan stream
 		defer resp.Body.Close()
 		defer close(wrapped)
 		for event := range events {
-			wrapped <- event
+			select {
+			case wrapped <- event:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 	return wrapped, nil

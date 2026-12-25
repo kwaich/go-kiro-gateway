@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -21,19 +22,45 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+// defaultMaxRequestBodyBytes caps inbound request bodies to avoid unbounded
+// memory usage on oversized requests.
+const defaultMaxRequestBodyBytes int64 = 32 << 20 // 32 MiB
+
 // Server holds all dependencies and the chi router for the gateway.
 type Server struct {
-	config      *config.Config
-	router      chi.Router
-	auth        auth.AuthManager
-	cache       cache.ModelCache
-	resolver    resolver.Resolver
-	backend     backend.Backend
-	debugLogger debug.DebugLogger
-	truncState  *truncation.State
+	config              *config.Config
+	router              chi.Router
+	auth                auth.AuthManager
+	cache               cache.ModelCache
+	resolver            resolver.Resolver
+	backend             backend.Backend
+	debugLogger         debug.DebugLogger
+	truncState          *truncation.State
+	maxRequestBodyBytes int64
 
 	mu         sync.Mutex
 	httpServer *http.Server
+}
+
+func (s *Server) maxBodyBytes() int64 {
+	if s.maxRequestBodyBytes > 0 {
+		return s.maxRequestBodyBytes
+	}
+	return defaultMaxRequestBodyBytes
+}
+
+func (s *Server) readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes())
+	return io.ReadAll(r.Body)
+}
+
+func (s *Server) limitRequestBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes())
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // New creates a Server with all dependencies injected, wires the chi
@@ -107,9 +134,10 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 func (s *Server) buildRouter() chi.Router {
 	r := chi.NewRouter()
 
-	// Global middleware stack: CORS → Auth → Debug.
+	// Global middleware stack: CORS → Auth → BodyLimit → Debug.
 	r.Use(middleware.CORS())
 	r.Use(middleware.Auth(s.config.ProxyAPIKey))
+	r.Use(s.limitRequestBody)
 	r.Use(debug.Middleware(s.debugLogger))
 
 	// Health routes — these pass through the auth middleware without

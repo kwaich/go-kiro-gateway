@@ -8,10 +8,10 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -35,8 +35,16 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
 	// Parse request body.
-	body, err := io.ReadAll(r.Body)
+	body, err := s.readRequestBody(w, r)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			log.Warn().Int64("limit_bytes", maxBytesErr.Limit).Msg("Request body exceeded limit")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			w.Write(gwerrors.AnthropicErrorResponse("Request body too large", "invalid_request_error"))
+			return
+		}
 		log.Error().Err(err).Msg("Failed to read request body")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
@@ -51,6 +59,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		w.Write(gwerrors.AnthropicValidationError(fmt.Sprintf("Invalid JSON: %v", err)))
 		return
 	}
+	body = nil
 
 	log.Info().
 		Str("model", req.Model).
@@ -141,9 +150,16 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	maxInputTokens := s.cache.GetMaxInputTokens(modelID)
 	streamOpts := streaming.DefaultStreamOptions(s.config)
 
+	model := req.Model
+	stream := req.Stream
+	reserveTokens := req.MaxTokens
+	req = models.AnthropicMessagesRequest{}
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
+
 	// Build the payload within an input-token budget and send it: trims oldest
 	// history proactively and retries on CONTENT_LENGTH_EXCEEDS_THRESHOLD.
-	events, inputTokens, err := s.completeWithSizeRecovery(r.Context(), sizeRecoveryParams{
+	events, inputTokens, err := s.completeWithSizeRecovery(streamCtx, sizeRecoveryParams{
 		Messages:       converted.Messages,
 		SystemPrompt:   converted.SystemPrompt,
 		Tools:          converted.Tools,
@@ -153,22 +169,24 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		InjectThinking: true,
 		Thinking:       thinkingConfig,
 		Effort:         effort,
-		Model:          req.Model,
+		Model:          model,
 		KiroURL:        kiroURL,
-		Stream:         req.Stream,
+		Stream:         stream,
 		StreamOpts:     streamOpts,
 		MaxInputTokens: maxInputTokens,
-		ReserveTokens:  req.MaxTokens,
+		ReserveTokens:  reserveTokens,
 	})
+	// Release converted request structures before streaming begins.
+	converted = nil
 	if err != nil {
 		s.writeAnthropicUpstreamError(w, err, start)
 		return
 	}
 
-	if req.Stream {
-		s.handleAnthropicStreaming(w, events, req.Model, maxInputTokens, inputTokens, streamOpts, start)
+	if stream {
+		s.handleAnthropicStreaming(w, events, model, maxInputTokens, inputTokens, streamOpts, start)
 	} else {
-		s.handleAnthropicNonStreaming(w, events, req.Model, maxInputTokens, inputTokens, streamOpts, start)
+		s.handleAnthropicNonStreaming(w, events, model, maxInputTokens, inputTokens, streamOpts, start)
 	}
 }
 

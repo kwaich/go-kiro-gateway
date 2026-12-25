@@ -16,8 +16,8 @@
 package parser
 
 import (
+	"bytes"
 	"encoding/json"
-	"strings"
 )
 
 // Event type constants identify the kind of each parsed event.
@@ -65,7 +65,7 @@ type UsageData struct {
 
 // eventPattern maps a JSON prefix to its event type for scanning.
 type eventPattern struct {
-	prefix    string
+	prefix    []byte
 	eventType string
 }
 
@@ -73,14 +73,14 @@ type eventPattern struct {
 // by specificity. The parser finds the earliest match in the buffer
 // on each iteration.
 var knownPatterns = []eventPattern{
-	{`{"content":`, EventContent},
-	{`{"text":`, EventReasoning},
-	{`{"name":`, EventToolStart},
-	{`{"input":`, EventToolInput},
-	{`{"stop":`, EventToolStop},
-	{`{"usage":`, EventUsage},
-	{`{"contextUsagePercentage":`, EventContextUsage},
-	{`{"stopDetails":`, EventRefusal},
+	{[]byte(`{"content":`), EventContent},
+	{[]byte(`{"text":`), EventReasoning},
+	{[]byte(`{"name":`), EventToolStart},
+	{[]byte(`{"input":`), EventToolInput},
+	{[]byte(`{"stop":`), EventToolStop},
+	{[]byte(`{"usage":`), EventUsage},
+	{[]byte(`{"contextUsagePercentage":`), EventContextUsage},
+	{[]byte(`{"stopDetails":`), EventRefusal},
 }
 
 // ParseEventStream parses raw bytes from a Kiro API response into a
@@ -92,20 +92,21 @@ var knownPatterns = []eventPattern{
 // first occurrence is kept). If a JSON object is incomplete at the
 // end of the data (straddles a read boundary), the unparsed bytes
 // are returned as the second value so the caller can prepend them to
-// the next read buffer.
+// the next read buffer. The returned remainder aliases data's backing
+// array (with cap == len so appending is safe); callers that reuse
+// data must copy it before overwriting data.
 func ParseEventStream(data []byte) ([]KiroStreamEvent, []byte) {
-	text := string(data)
 	var events []KiroStreamEvent
 	var lastContent string
 	hasLastContent := false
 
 	for {
-		// Find the earliest known pattern in the remaining text.
+		// Find the earliest known pattern in the remaining bytes.
 		earliestPos := -1
 		var earliestType string
 
 		for _, p := range knownPatterns {
-			pos := strings.Index(text, p.prefix)
+			pos := bytes.Index(data, p.prefix)
 			if pos != -1 && (earliestPos == -1 || pos < earliestPos) {
 				earliestPos = pos
 				earliestType = p.eventType
@@ -117,19 +118,20 @@ func ParseEventStream(data []byte) ([]KiroStreamEvent, []byte) {
 		}
 
 		// Extract the complete JSON object starting at earliestPos.
-		jsonEnd := findMatchingBrace(text, earliestPos)
+		jsonEnd := findMatchingBrace(data, earliestPos)
 		if jsonEnd == -1 {
 			// Incomplete JSON — return the unparsed remainder to the caller
-			// so it can be prepended to the next read buffer.
-			return events, []byte(text[earliestPos:])
+			// so it can be prepended to the next read buffer. Use a full slice
+			// expression so appends by callers cannot overwrite beyond len(data).
+			return events, data[earliestPos:len(data):len(data)]
 		}
 
-		jsonStr := text[earliestPos : jsonEnd+1]
-		text = text[jsonEnd+1:]
+		jsonBytes := data[earliestPos : jsonEnd+1]
+		data = data[jsonEnd+1:]
 
 		// Parse the JSON into a generic map.
 		var raw map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(jsonStr), &raw); err != nil {
+		if err := json.Unmarshal(jsonBytes, &raw); err != nil {
 			continue
 		}
 
@@ -435,8 +437,8 @@ func processContextUsageEvent(raw map[string]json.RawMessage) *KiroStreamEvent {
 // braces and quoted strings with escape sequences.
 //
 // Returns -1 if no matching brace is found (incomplete JSON).
-func findMatchingBrace(text string, startPos int) int {
-	if startPos >= len(text) || text[startPos] != '{' {
+func findMatchingBrace[S ~string | ~[]byte](data S, startPos int) int {
+	if startPos >= len(data) || data[startPos] != '{' {
 		return -1
 	}
 
@@ -444,8 +446,8 @@ func findMatchingBrace(text string, startPos int) int {
 	inString := false
 	escapeNext := false
 
-	for i := startPos; i < len(text); i++ {
-		ch := text[i]
+	for i := startPos; i < len(data); i++ {
+		ch := data[i]
 
 		if escapeNext {
 			escapeNext = false

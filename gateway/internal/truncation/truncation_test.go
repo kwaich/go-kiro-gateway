@@ -1,6 +1,7 @@
 package truncation
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -219,6 +220,120 @@ func TestState_ConcurrentAccess(t *testing.T) {
 
 	wg.Wait()
 	// No panic or data race = pass.
+}
+
+func TestState_ToolTruncationEvictsOldestAndRefreshesOnOverwrite(t *testing.T) {
+	s := newStateWithMaxEntries(2)
+
+	s.SaveToolTruncation("call_1", "Tool1", nil)
+	s.SaveToolTruncation("call_2", "Tool2", nil)
+	// Overwrite call_1 so it becomes newest; cache size stays 2.
+	s.SaveToolTruncation("call_1", "Tool1Updated", nil)
+
+	stats := s.CacheStats()
+	if stats["tool_truncations"] != 2 {
+		t.Fatalf("tool_truncations = %d, want 2", stats["tool_truncations"])
+	}
+
+	// Inserting call_3 should evict call_2 (oldest).
+	s.SaveToolTruncation("call_3", "Tool3", nil)
+
+	if got := s.GetToolTruncation("call_2"); got != nil {
+		t.Errorf("expected call_2 to be evicted, got %+v", got)
+	}
+	info1 := s.GetToolTruncation("call_1")
+	if info1 == nil || info1.ToolName != "Tool1Updated" {
+		t.Errorf("expected call_1 with updated name, got %+v", info1)
+	}
+	// GetToolTruncation removed call_1, freeing capacity; saving call_4 should not evict call_3.
+	s.SaveToolTruncation("call_4", "Tool4", nil)
+	if s.GetToolTruncation("call_3") == nil {
+		t.Error("expected call_3 to remain after Get freed capacity")
+	}
+	if s.GetToolTruncation("call_4") == nil {
+		t.Error("expected call_4 to be present")
+	}
+	if got := s.CacheStats()["tool_truncations"]; got != 0 {
+		t.Errorf("tool_truncations = %d, want 0", got)
+	}
+}
+
+func TestState_ContentTruncationEvictsOldestAndRefreshesOnOverwrite(t *testing.T) {
+	s := newStateWithMaxEntries(2)
+
+	c1 := "content one"
+	c2 := "content two"
+	c3 := "content three"
+	c4 := "content four"
+
+	s.SaveContentTruncation(c1)
+	s.SaveContentTruncation(c2)
+	// Refresh c1 so c2 is oldest.
+	s.SaveContentTruncation(c1)
+
+	if got := s.CacheStats()["content_truncations"]; got != 2 {
+		t.Fatalf("content_truncations = %d, want 2", got)
+	}
+
+	s.SaveContentTruncation(c3)
+	if got := s.GetContentTruncation(c2); got != nil {
+		t.Errorf("expected c2 to be evicted, got %+v", got)
+	}
+	if s.GetContentTruncation(c1) == nil {
+		t.Error("expected c1 to remain after refresh")
+	}
+	// Save c4 into freed slot; c3 should remain.
+	s.SaveContentTruncation(c4)
+	if s.GetContentTruncation(c3) == nil {
+		t.Error("expected c3 to remain after Get freed capacity")
+	}
+	if s.GetContentTruncation(c4) == nil {
+		t.Error("expected c4 to be present")
+	}
+	if got := s.CacheStats()["content_truncations"]; got != 0 {
+		t.Errorf("content_truncations = %d, want 0", got)
+	}
+	// Sanity check beyond capacity loop.
+	for i := 0; i < 10; i++ {
+		s.SaveContentTruncation(fmt.Sprintf("k%d", i))
+	}
+	if got := s.CacheStats()["content_truncations"]; got != 2 {
+		t.Errorf("content_truncations after 10 inserts = %d, want 2", got)
+	}
+}
+
+func TestState_ConcurrentEviction(t *testing.T) {
+	s := newStateWithMaxEntries(4)
+	var wg sync.WaitGroup
+
+	for i := 0; i < 100; i++ {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			id := fmt.Sprintf("key_%d", i%12)
+			s.SaveToolTruncation(id, "Tool", nil)
+			s.SaveContentTruncation(id)
+		}(i)
+		go func(i int) {
+			defer wg.Done()
+			id := fmt.Sprintf("key_%d", i%12)
+			s.GetToolTruncation(id)
+			s.GetContentTruncation(id)
+			stats := s.CacheStats()
+			if stats["tool_truncations"] > 4 {
+				t.Errorf("tool_truncations = %d, exceeded cap 4", stats["tool_truncations"])
+			}
+			if stats["content_truncations"] > 4 {
+				t.Errorf("content_truncations = %d, exceeded cap 4", stats["content_truncations"])
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	stats := s.CacheStats()
+	if stats["tool_truncations"] > 4 || stats["content_truncations"] > 4 {
+		t.Errorf("final stats exceeded cap 4: %+v", stats)
+	}
 }
 
 // =========================================================================

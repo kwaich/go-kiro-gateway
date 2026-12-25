@@ -733,3 +733,131 @@ func TestParseKiroStream_NativeReasoning(t *testing.T) {
 		t.Fatalf("content events = %+v, want one %q", contentEvents, "Done")
 	}
 }
+
+type chunkedReader struct {
+	data      []byte
+	chunkSize int
+	pos       int
+}
+
+func (c *chunkedReader) Read(p []byte) (int, error) {
+	if c.pos >= len(c.data) {
+		return 0, io.EOF
+	}
+	n := c.chunkSize
+	if n > len(p) {
+		n = len(p)
+	}
+	if n > len(c.data)-c.pos {
+		n = len(c.data) - c.pos
+	}
+	copy(p[:n], c.data[c.pos:c.pos+n])
+	c.pos += n
+	return n, nil
+}
+
+func TestParseKiroStream_LargeEventAcrossMultipleReads(t *testing.T) {
+	largeText := strings.Repeat("abcdefghij", 10000) // 100 KB single JSON event
+	data := combineChunks(
+		makeContentChunk(largeText),
+		makeContentChunk("tail"),
+	)
+
+	// Feed in 16 KB reads so leftover grows well past 64 KB across reads.
+	r := &chunkedReader{data: data, chunkSize: 16 * 1024}
+	ch := ParseKiroStream(context.Background(), r, defaultOpts())
+	events := collectEvents(ch)
+
+	contentEvents := filterByType(events, EventTypeContent)
+	if len(contentEvents) != 2 {
+		t.Fatalf("expected 2 content events, got %d", len(contentEvents))
+	}
+	if contentEvents[0].Content != largeText {
+		t.Errorf("large event len = %d, want %d (content corrupted)", len(contentEvents[0].Content), len(largeText))
+	}
+	if contentEvents[1].Content != "tail" {
+		t.Errorf("tail event = %q, want %q", contentEvents[1].Content, "tail")
+	}
+}
+
+func TestParseKiroStream_LeftoverShrinkAndOverlapShift(t *testing.T) {
+	t.Run("shrink_after_large_event", func(t *testing.T) {
+		largeText := strings.Repeat("a", 70*1024)
+		smallText := strings.Repeat("b", 512)
+		largeChunk := makeContentChunk(largeText)
+		smallChunk := makeContentChunk(smallText)
+
+		// Split partway through smallChunk so when largeChunk finishes,
+		// cap(leftover) > 64 KiB and len(remaining) < 8 KiB.
+		splitAt := len(largeChunk) + 100
+		data := append(append([]byte{}, largeChunk...), smallChunk...)
+		r := &scriptedChunkReader{chunks: [][]byte{
+			data[:20*1024],
+			data[20*1024 : 40*1024],
+			data[40*1024 : 60*1024],
+			data[60*1024 : splitAt],
+			data[splitAt:],
+		}}
+
+		events := collectEvents(ParseKiroStream(context.Background(), r, defaultOpts()))
+		contentEvents := filterByType(events, EventTypeContent)
+		if len(contentEvents) != 2 {
+			t.Fatalf("got %d content events, want 2", len(contentEvents))
+		}
+		if contentEvents[0].Content != largeText {
+			t.Errorf("first event len = %d, want %d", len(contentEvents[0].Content), len(largeText))
+		}
+		if contentEvents[1].Content != smallText {
+			t.Errorf("second event len = %d, want %d", len(contentEvents[1].Content), len(smallText))
+		}
+	})
+
+	t.Run("overlap_shift_after_large_event", func(t *testing.T) {
+		largeText := strings.Repeat("c", 70*1024)
+		nextText := strings.Repeat("d", 16*1024)
+		largeChunk := makeContentChunk(largeText)
+		nextChunk := makeContentChunk(nextText)
+
+		// Split so when largeChunk finishes, remaining is >= 8 KiB at a non-zero offset.
+		splitAt := len(largeChunk) + 10*1024
+		data := append(append([]byte{}, largeChunk...), nextChunk...)
+		r := &scriptedChunkReader{chunks: [][]byte{
+			data[:20*1024],
+			data[20*1024 : 40*1024],
+			data[40*1024 : 60*1024],
+			data[60*1024 : splitAt],
+			data[splitAt:],
+		}}
+
+		events := collectEvents(ParseKiroStream(context.Background(), r, defaultOpts()))
+		contentEvents := filterByType(events, EventTypeContent)
+		if len(contentEvents) != 2 {
+			t.Fatalf("got %d content events, want 2", len(contentEvents))
+		}
+		if contentEvents[0].Content != largeText {
+			t.Errorf("first event len = %d, want %d", len(contentEvents[0].Content), len(largeText))
+		}
+		if contentEvents[1].Content != nextText {
+			t.Errorf("second event len = %d, want %d", len(contentEvents[1].Content), len(nextText))
+		}
+	})
+}
+
+type scriptedChunkReader struct {
+	chunks [][]byte
+	idx    int
+}
+
+func (s *scriptedChunkReader) Read(p []byte) (int, error) {
+	if s.idx >= len(s.chunks) {
+		return 0, io.EOF
+	}
+	c := s.chunks[s.idx]
+	n := copy(p, c)
+	if n < len(c) {
+		s.chunks[s.idx] = c[n:]
+	} else {
+		s.idx++
+	}
+	return n, nil
+}

@@ -665,3 +665,18 @@ func TestParseEventStream_ToolStopWithName(t *testing.T) {
 		t.Errorf("event type = %q, want %q", events[0].Type, EventToolStop)
 	}
 }
+
+func TestParseEventStream_RemainderDoesNotAliasForAppend(t *testing.T) {
+	// Include trailing complete bytes after an incomplete frame? No, incomplete
+	// frame runs to len(data); verify cap(remaining) == len(remaining) so
+	// appending to remaining cannot mutate any underlying slice beyond it.
+	raw := make([]byte, 0, 128)
+	raw = append(raw, `{"content":"Hello"}{"content":"wor`...)
+	events, remaining := ParseEventStream(raw)
+	if len(events) != 1 || events[0].Content != "Hello" {
+		t.Fatalf("unexpected events: %+v", events)
+	}
+	if cap(remaining) != len(remaining) {
+		t.Errorf("cap(remaining) = %d, want len(remaining) = %d", cap(remaining), len(remaining))
+	}
+}

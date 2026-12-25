@@ -11,10 +11,10 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -51,8 +51,16 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Parse request body.
-	body, err := io.ReadAll(r.Body)
+	body, err := s.readRequestBody(w, r)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			log.Warn().Int64("limit_bytes", maxBytesErr.Limit).Msg("Request body exceeded limit")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			w.Write(gwerrors.OpenAIErrorResponse("Request body too large", "invalid_request_error", "request_too_large"))
+			return
+		}
 		log.Error().Err(err).Msg("Failed to read request body")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
@@ -67,6 +75,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		w.Write(gwerrors.OpenAIValidationError(fmt.Sprintf("Invalid JSON: %v", err)))
 		return
 	}
+	body = nil
 
 	log.Info().
 		Str("model", req.Model).
@@ -149,8 +158,14 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		reserveTokens = *req.MaxOutputTokens
 	}
 
+	model := req.Model
+	stream := req.Stream
+	req = models.ResponsesRequest{}
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
+
 	// Build the payload within an input-token budget and send it.
-	events, inputTokens, err := s.completeWithSizeRecovery(r.Context(), sizeRecoveryParams{
+	events, inputTokens, err := s.completeWithSizeRecovery(streamCtx, sizeRecoveryParams{
 		Messages:       converted.Messages,
 		SystemPrompt:   converted.SystemPrompt,
 		Tools:          converted.Tools,
@@ -158,22 +173,24 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		ConversationID: conversationID,
 		ProfileARN:     profileARN,
 		InjectThinking: true,
-		Model:          req.Model,
+		Model:          model,
 		KiroURL:        kiroURL,
-		Stream:         req.Stream,
+		Stream:         stream,
 		StreamOpts:     streamOpts,
 		MaxInputTokens: maxInputTokens,
 		ReserveTokens:  reserveTokens,
 	})
+	// Release converted request structures before streaming begins.
+	converted = nil
 	if err != nil {
 		s.writeResponsesUpstreamError(w, err, start)
 		return
 	}
 
-	if req.Stream {
-		s.handleResponsesStreaming(w, events, req.Model, maxInputTokens, inputTokens, streamOpts, customToolNames, start)
+	if stream {
+		s.handleResponsesStreaming(w, events, model, maxInputTokens, inputTokens, streamOpts, customToolNames, start)
 	} else {
-		s.handleResponsesNonStreaming(w, events, req.Model, maxInputTokens, inputTokens, streamOpts, customToolNames, start)
+		s.handleResponsesNonStreaming(w, events, model, maxInputTokens, inputTokens, streamOpts, customToolNames, start)
 	}
 }
 

@@ -628,7 +628,7 @@ func TestClientForRequest_NonStreamingUsesSharedClient(t *testing.T) {
 	}
 }
 
-func TestClientForRequest_StreamingCreatesNewClient(t *testing.T) {
+func TestClientForRequest_StreamingUsesDedicatedNoKeepAliveClient(t *testing.T) {
 	authMgr := testAuthManager()
 	cfg := testConfig()
 	kc := NewKiroClient(authMgr, cfg).(*kiroHTTPClient)
@@ -636,14 +636,104 @@ func TestClientForRequest_StreamingCreatesNewClient(t *testing.T) {
 	client1 := kc.clientForRequest(true)
 	client2 := kc.clientForRequest(true)
 
-	// Each streaming request should get a new client.
-	if client1 == client2 {
-		t.Error("streaming requests should create new clients")
+	// Streaming requests should reuse the dedicated streaming client.
+	if client1 != client2 {
+		t.Error("streaming requests should reuse the dedicated streaming client")
 	}
 
 	// Streaming client should not be the shared client.
 	if client1 == kc.sharedClient {
 		t.Error("streaming client should not be the shared client")
+	}
+
+	if client1.Timeout != 0 {
+		t.Errorf("streaming client Timeout = %v, want 0", client1.Timeout)
+	}
+
+	tr, ok := client1.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("streaming client Transport type = %T, want *http.Transport", client1.Transport)
+	}
+	if !tr.DisableKeepAlives {
+		t.Error("streaming client DisableKeepAlives = false, want true")
+	}
+}
+
+type countingMarshaler struct {
+	calls atomic.Int32
+}
+
+func (c *countingMarshaler) MarshalJSON() ([]byte, error) {
+	c.calls.Add(1)
+	return []byte(`{"ok":true}`), nil
+}
+
+func TestRequestWithRetry_MarshalsPayloadOnceAcrossRetries(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != `{"ok":true}` {
+			t.Errorf("attempt %d body = %q, want %q", attempts.Load()+1, string(body), `{"ok":true}`)
+		}
+		if attempts.Add(1) < 3 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	payload := &countingMarshaler{}
+	client := NewKiroClient(testAuthManager(), testConfig())
+	resp, err := client.RequestWithRetry(context.Background(), http.MethodPost, server.URL, payload, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	resp.Body.Close()
+
+	if got := attempts.Load(); got != 3 {
+		t.Errorf("attempts = %d, want 3", got)
+	}
+	if got := payload.calls.Load(); got != 1 {
+		t.Errorf("MarshalJSON calls = %d, want 1", got)
+	}
+}
+
+type countingReadCloser struct {
+	remaining int
+	readBytes int
+	closed    bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if n > c.remaining {
+		n = c.remaining
+	}
+	c.remaining -= n
+	c.readBytes += n
+	return n, nil
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestDrainAndClose_LimitsReadTo4KB(t *testing.T) {
+	body := &countingReadCloser{remaining: 16 * 1024}
+	resp := &http.Response{Body: body}
+
+	drainAndClose(resp)
+
+	if body.readBytes != 4096 {
+		t.Errorf("drainAndClose read %d bytes, want 4096", body.readBytes)
+	}
+	if !body.closed {
+		t.Error("expected response body to be closed")
 	}
 }
 

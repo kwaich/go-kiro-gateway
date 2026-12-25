@@ -7,7 +7,7 @@
 //   - 5xx: exponential backoff and retry
 //   - Timeouts: exponential backoff and retry
 //
-// For streaming requests, a per-request *http.Client is created with
+// For streaming requests, a dedicated *http.Client is used with
 // Transport.DisableKeepAlives = true to prevent CLOSE_WAIT connection leaks.
 // Non-streaming requests share a pooled *http.Client for efficiency.
 package client
@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/rs/zerolog/log"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -48,8 +49,8 @@ type KiroClient interface {
 // ---------------------------------------------------------------------------
 
 // NewKiroClient creates a KiroClient backed by a shared *http.Client for
-// non-streaming requests. The shared client uses connection pooling via
-// http.Transport for efficiency.
+// non-streaming requests and a dedicated no-keep-alive *http.Client for
+// streaming requests.
 func NewKiroClient(authMgr auth.AuthManager, cfg *config.Config) KiroClient {
 	transport := buildTransport(cfg)
 
@@ -58,10 +59,19 @@ func NewKiroClient(authMgr auth.AuthManager, cfg *config.Config) KiroClient {
 		Timeout:   300 * time.Second,
 	}
 
+	streamingTransport := transport.Clone()
+	streamingTransport.DisableKeepAlives = true
+	streamingClient := &http.Client{
+		Transport: streamingTransport,
+		// No overall timeout for streaming — the caller controls
+		// cancellation via context.
+	}
+
 	return &kiroHTTPClient{
-		auth:         authMgr,
-		sharedClient: sharedClient,
-		config:       cfg,
+		auth:            authMgr,
+		sharedClient:    sharedClient,
+		streamingClient: streamingClient,
+		config:          cfg,
 	}
 }
 
@@ -70,11 +80,12 @@ func NewKiroClient(authMgr auth.AuthManager, cfg *config.Config) KiroClient {
 // ---------------------------------------------------------------------------
 
 // kiroHTTPClient implements KiroClient. It holds a shared *http.Client for
-// non-streaming requests and creates per-request clients for streaming.
+// non-streaming requests and a dedicated DisableKeepAlives client for streaming.
 type kiroHTTPClient struct {
-	auth         auth.AuthManager
-	sharedClient *http.Client
-	config       *config.Config
+	auth            auth.AuthManager
+	sharedClient    *http.Client
+	streamingClient *http.Client
+	config          *config.Config
 }
 
 // RequestWithRetry sends an HTTP request to the given URL with the specified
@@ -93,6 +104,17 @@ type kiroHTTPClient struct {
 func (c *kiroHTTPClient) RequestWithRetry(ctx context.Context, method, reqURL string, payload any, stream bool) (*http.Response, error) {
 	maxRetries := c.config.MaxRetries
 
+	// Marshal the payload once before retrying.
+	var bodyBytes []byte
+	if payload != nil {
+		var err error
+		bodyBytes, err = json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal request payload: %w", err)
+		}
+		log.Debug().Int("payload_bytes", len(bodyBytes)).Msg("Kiro request payload size")
+	}
+
 	var lastErr error
 
 	for attempt := 0; attempt < maxRetries; attempt++ {
@@ -100,16 +122,6 @@ func (c *kiroHTTPClient) RequestWithRetry(ctx context.Context, method, reqURL st
 		token, err := c.auth.GetAccessToken(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get access token: %w", err)
-		}
-
-		// Marshal the payload to JSON.
-		var bodyBytes []byte
-		if payload != nil {
-			bodyBytes, err = json.Marshal(payload)
-			if err != nil {
-				return nil, fmt.Errorf("failed to marshal request payload: %w", err)
-			}
-			log.Debug().Int("payload_bytes", len(bodyBytes)).Msg("Kiro request payload size")
 		}
 
 		// Build the HTTP request.
@@ -200,25 +212,14 @@ func (c *kiroHTTPClient) RequestWithRetry(ctx context.Context, method, reqURL st
 // Client selection
 // ---------------------------------------------------------------------------
 
-// clientForRequest returns the appropriate *http.Client. For streaming
-// requests a fresh client with DisableKeepAlives=true is created to prevent
-// CLOSE_WAIT connection leaks. For non-streaming requests the shared pooled
-// client is returned.
+// clientForRequest returns the appropriate *http.Client. Streaming requests
+// reuse a dedicated client with DisableKeepAlives=true to prevent CLOSE_WAIT
+// connection leaks without allocating a new Transport per request.
 func (c *kiroHTTPClient) clientForRequest(stream bool) *http.Client {
 	if !stream {
 		return c.sharedClient
 	}
-
-	// Per-request client for streaming — disable keep-alives so the
-	// connection is closed when the response body is drained.
-	transport := buildTransport(c.config)
-	transport.DisableKeepAlives = true
-
-	return &http.Client{
-		Transport: transport,
-		// No overall timeout for streaming — the caller controls
-		// cancellation via context.
-	}
+	return c.streamingClient
 }
 
 // ---------------------------------------------------------------------------
@@ -336,20 +337,13 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 // Response helpers
 // ---------------------------------------------------------------------------
 
-// drainAndClose reads and discards the response body then closes it. This
-// ensures the underlying TCP connection can be reused by the connection pool.
+// drainAndClose reads and discards up to 4KB of the response body then closes
+// it, allowing the underlying TCP connection to be reused by the pool.
 func drainAndClose(resp *http.Response) {
 	if resp == nil || resp.Body == nil {
 		return
 	}
-	// Read up to 4KB to allow connection reuse, then close.
-	buf := make([]byte, 4096)
-	for {
-		_, err := resp.Body.Read(buf)
-		if err != nil {
-			break
-		}
-	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 }
 

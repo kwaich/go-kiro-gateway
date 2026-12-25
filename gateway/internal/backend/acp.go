@@ -190,35 +190,52 @@ func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streami
 		// concurrent request that reuses this sessionID and re-registers its own
 		// notif channel could have it clobbered by a late delete here.
 
-		emit := func(notif *SessionNotification) {
+		sendEvent := func(evt streaming.KiroEvent) bool {
+			select {
+			case events <- evt:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+
+		cancelTurn := func() {
+			b.notifs.Delete(sessionID) // drop session (not pooled) before cancel RPC
+			cancelCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = b.sessionCancel(cancelCtx, sessionID)
+		}
+
+		emit := func(notif *SessionNotification) bool {
 			update, err := ParseUpdate(notif.Update)
 			if err != nil {
 				b.logger.Warn().Err(err).Msg("skipping malformed ACP update")
-				return
+				return true
 			}
 			if update == nil {
-				return // unhandled variant
+				return true // unhandled variant
 			}
 			switch u := update.(type) {
 			case *AgentMessageChunk:
-				events <- streaming.KiroEvent{
+				return sendEvent(streaming.KiroEvent{
 					Type:    streaming.EventTypeContent,
 					Content: u.Content.Text,
-				}
+				})
 			case *ToolCallNotification:
 				if u.Status == "pending" || u.Status == "in_progress" {
-					events <- streaming.KiroEvent{
+					return sendEvent(streaming.KiroEvent{
 						Type: streaming.EventTypeToolCall,
 						ToolCall: &streaming.ToolCallInfo{
 							ID:        u.ToolCallID,
 							Name:      u.Title,
 							Arguments: "{}",
 						},
-					}
+					})
 				}
 			case *ToolCallUpdate:
 				// Progress update — no KiroEvent equivalent, skip.
 			}
+			return true
 		}
 
 		var res promptResult
@@ -226,24 +243,33 @@ func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streami
 		for {
 			select {
 			case <-ctx.Done():
-				_ = b.sessionCancel(context.Background(), sessionID)
-				b.notifs.Delete(sessionID) // drop session (not pooled)
+				cancelTurn()
 				return
 
 			case <-b.done:
-				events <- streaming.KiroEvent{
+				sendEvent(streaming.KiroEvent{
 					Type:  streaming.EventTypeError,
 					Error: fmt.Errorf("acp: kiro-cli subprocess exited unexpectedly"),
-				}
+				})
 				b.notifs.Delete(sessionID)
 				return
 
 			case notif := <-notifCh:
-				emit(notif)
+				if !emit(notif) {
+					cancelTurn()
+					return
+				}
 
 			case res = <-promptDone:
 				break loop
 			}
+		}
+
+		// If ctx was cancelled concurrently with promptDone, always cancel the
+		// turn and drop the session rather than emitting a spurious error.
+		if ctx.Err() != nil {
+			cancelTurn()
+			return
 		}
 
 		// Turn complete. dispatchLoop enqueues updates before the prompt
@@ -252,7 +278,10 @@ func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streami
 		for drained := false; !drained; {
 			select {
 			case notif := <-notifCh:
-				emit(notif)
+				if !emit(notif) {
+					cancelTurn()
+					return
+				}
 			default:
 				drained = true
 			}
@@ -260,10 +289,10 @@ func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streami
 
 		if res.err != nil {
 			// Don't pool a session whose turn errored.
-			events <- streaming.KiroEvent{
+			sendEvent(streaming.KiroEvent{
 				Type:  streaming.EventTypeError,
 				Error: fmt.Errorf("acp: session/prompt failed: %w", res.err),
-			}
+			})
 			b.notifs.Delete(sessionID)
 			return
 		}

@@ -10,6 +10,7 @@
 package truncation
 
 import (
+	"container/list"
 	"crypto/sha256"
 	"fmt"
 	"strings"
@@ -18,6 +19,10 @@ import (
 
 	"github.com/rs/zerolog/log"
 )
+
+// defaultMaxTruncationEntries caps each truncation cache (tool and content) so
+// abandoned sessions cannot grow memory without bound.
+const defaultMaxTruncationEntries = 1024
 
 // ToolTruncationInfo holds information about a truncated tool call.
 type ToolTruncationInfo struct {
@@ -35,21 +40,35 @@ type ContentTruncationInfo struct {
 	Timestamp      float64
 }
 
-// State is an in-memory cache for truncation recovery information.
-// Entries persist until retrieved (one-time get-and-delete) or until
-// the gateway restarts. There is no TTL — if a user takes a break for
-// hours, truncation info should still be available.
+// State is a bounded in-memory cache for truncation recovery information.
+// Entries persist until retrieved (one-time get-and-delete), evicted when a
+// cache exceeds its entry cap (oldest-written first), or until the gateway
+// restarts. There is no TTL — if a user takes a break for hours, truncation
+// info remains available unless pushed out by newer entries.
 type State struct {
 	mu           sync.Mutex
-	toolCache    map[string]ToolTruncationInfo
-	contentCache map[string]ContentTruncationInfo
+	maxEntries   int
+	toolCache    map[string]*list.Element
+	toolOrder    *list.List
+	contentCache map[string]*list.Element
+	contentOrder *list.List
 }
 
-// NewState creates an empty truncation state cache.
+// NewState creates an empty truncation state cache with the default entry cap.
 func NewState() *State {
+	return newStateWithMaxEntries(defaultMaxTruncationEntries)
+}
+
+func newStateWithMaxEntries(maxEntries int) *State {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxTruncationEntries
+	}
 	return &State{
-		toolCache:    make(map[string]ToolTruncationInfo),
-		contentCache: make(map[string]ContentTruncationInfo),
+		maxEntries:   maxEntries,
+		toolCache:    make(map[string]*list.Element),
+		toolOrder:    list.New(),
+		contentCache: make(map[string]*list.Element),
+		contentOrder: list.New(),
 	}
 }
 
@@ -62,11 +81,24 @@ func (s *State) SaveToolTruncation(toolCallID, toolName string, truncationInfo m
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.toolCache[toolCallID] = ToolTruncationInfo{
+	entry := ToolTruncationInfo{
 		ToolCallID:     toolCallID,
 		ToolName:       toolName,
 		TruncationInfo: truncationInfo,
 		Timestamp:      float64(time.Now().Unix()),
+	}
+
+	if elem, ok := s.toolCache[toolCallID]; ok {
+		elem.Value = entry
+		s.toolOrder.MoveToBack(elem)
+	} else {
+		if len(s.toolCache) >= s.maxEntries {
+			if oldest := s.toolOrder.Front(); oldest != nil {
+				s.toolOrder.Remove(oldest)
+				delete(s.toolCache, oldest.Value.(ToolTruncationInfo).ToolCallID)
+			}
+		}
+		s.toolCache[toolCallID] = s.toolOrder.PushBack(entry)
 	}
 	log.Debug().Str("tool_call_id", toolCallID).Str("tool", toolName).Msg("saved tool truncation")
 }
@@ -78,11 +110,13 @@ func (s *State) GetToolTruncation(toolCallID string) *ToolTruncationInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	info, ok := s.toolCache[toolCallID]
+	elem, ok := s.toolCache[toolCallID]
 	if !ok {
 		return nil
 	}
 	delete(s.toolCache, toolCallID)
+	s.toolOrder.Remove(elem)
+	info := elem.Value.(ToolTruncationInfo)
 	log.Debug().Str("tool_call_id", toolCallID).Msg("retrieved tool truncation")
 	return &info
 }
@@ -104,10 +138,23 @@ func (s *State) SaveContentTruncation(content string) string {
 		preview = preview[:200]
 	}
 
-	s.contentCache[hash] = ContentTruncationInfo{
+	entry := ContentTruncationInfo{
 		MessageHash:    hash,
 		ContentPreview: preview,
 		Timestamp:      float64(time.Now().Unix()),
+	}
+
+	if elem, ok := s.contentCache[hash]; ok {
+		elem.Value = entry
+		s.contentOrder.MoveToBack(elem)
+	} else {
+		if len(s.contentCache) >= s.maxEntries {
+			if oldest := s.contentOrder.Front(); oldest != nil {
+				s.contentOrder.Remove(oldest)
+				delete(s.contentCache, oldest.Value.(ContentTruncationInfo).MessageHash)
+			}
+		}
+		s.contentCache[hash] = s.contentOrder.PushBack(entry)
 	}
 	log.Debug().Str("hash", hash).Msg("saved content truncation")
 	return hash
@@ -122,11 +169,13 @@ func (s *State) GetContentTruncation(content string) *ContentTruncationInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	info, ok := s.contentCache[hash]
+	elem, ok := s.contentCache[hash]
 	if !ok {
 		return nil
 	}
 	delete(s.contentCache, hash)
+	s.contentOrder.Remove(elem)
+	info := elem.Value.(ContentTruncationInfo)
 	log.Debug().Str("hash", hash).Msg("retrieved content truncation")
 	return &info
 }
