@@ -8,6 +8,7 @@ package streaming
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/parser"
@@ -54,13 +55,17 @@ type CollectedResponse struct {
 // CollectedResponse. It handles bracket tool call parsing and deduplication.
 func CollectFullResponse(events <-chan KiroEvent) *CollectedResponse {
 	resp := &CollectedResponse{}
-	var toolCallsFromStream []ToolCallInfo
+	var (
+		contentBuf          strings.Builder
+		thinkingBuf         strings.Builder
+		toolCallsFromStream []ToolCallInfo
+	)
 
 	for event := range events {
 		switch event.Type {
 		case EventTypeContent:
 			if event.Content != "" {
-				resp.Content += event.Content
+				contentBuf.WriteString(event.Content)
 			}
 			if event.ContextUsagePercentage > 0 {
 				resp.ContextUsagePercentage = event.ContextUsagePercentage
@@ -68,7 +73,7 @@ func CollectFullResponse(events <-chan KiroEvent) *CollectedResponse {
 
 		case EventTypeThinking:
 			if event.ThinkingContent != "" {
-				resp.ThinkingContent += event.ThinkingContent
+				thinkingBuf.WriteString(event.ThinkingContent)
 			}
 
 		case EventTypeToolCall:
@@ -83,7 +88,9 @@ func CollectFullResponse(events <-chan KiroEvent) *CollectedResponse {
 			}
 
 		case EventTypeError:
-			// Record the error so the caller can surface it, then stop.
+			// Populate any partial content accumulated so far, record the error, and stop.
+			resp.Content = contentBuf.String()
+			resp.ThinkingContent = thinkingBuf.String()
 			resp.Err = event.Error
 			return resp
 
@@ -91,6 +98,9 @@ func CollectFullResponse(events <-chan KiroEvent) *CollectedResponse {
 			// Normal end of stream.
 		}
 	}
+
+	resp.Content = contentBuf.String()
+	resp.ThinkingContent = thinkingBuf.String()
 
 	// Parse bracket-style tool calls from accumulated content.
 	bracketCalls := parser.ParseBracketToolCalls(resp.Content)

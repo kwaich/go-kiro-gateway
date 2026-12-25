@@ -23,6 +23,9 @@ import (
 
 // DebugLogger defines the interface for debug request logging.
 type DebugLogger interface {
+	// Enabled reports whether debug logging is active (false for "off").
+	Enabled() bool
+
 	// PrepareNewRequest initialises the logger for a new request.
 	// In "all" mode it clears the output directory.
 	// In "errors" mode it clears internal buffers.
@@ -61,6 +64,7 @@ type DebugLogger interface {
 
 type noopLogger struct{}
 
+func (noopLogger) Enabled() bool                { return false }
 func (noopLogger) PrepareNewRequest()           {}
 func (noopLogger) LogRequestBody(_ []byte)      {}
 func (noopLogger) LogKiroRequestBody(_ []byte)  {}
@@ -110,6 +114,14 @@ func NewDebugLogger(mode, debugDir string) DebugLogger {
 	default:
 		return noopLogger{}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Enabled
+// ---------------------------------------------------------------------------
+
+func (d *debugLogger) Enabled() bool {
+	return true
 }
 
 // ---------------------------------------------------------------------------

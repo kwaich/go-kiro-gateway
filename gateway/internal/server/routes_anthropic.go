@@ -125,22 +125,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		effort = converter.EffortFromBudgetTokens(thinkingConfig.BudgetTokens)
 	}
 
-	// Pre-validate payload construction (tool-name limits, message shape).
-	// The actual — and possibly history-trimmed — payload is rebuilt inside
-	// completeWithSizeRecovery. These validation errors do not depend on
-	// trimming, so surfacing them here preserves the 400 semantics.
-	if _, err := converter.BuildKiroPayload(converter.BuildKiroPayloadOptions{
-		Messages:       converted.Messages,
-		SystemPrompt:   converted.SystemPrompt,
-		ModelID:        modelID,
-		Tools:          converted.Tools,
-		ConversationID: conversationID,
-		ProfileARN:     profileARN,
-		InjectThinking: true,
-		Thinking:       thinkingConfig,
-		Effort:         effort,
-		Cfg:            s.config,
-	}); err != nil {
+	// Fast-fail tool-name limit validation before tokenizing and building the
+	// actual — possibly history-trimmed — payload inside completeWithSizeRecovery.
+	if err := converter.ValidateToolNames(converted.Tools); err != nil {
 		log.Error().Err(err).Msg("Payload build error")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
@@ -189,6 +176,15 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 // failed upstream request. It forwards the upstream status for *HTTPError and
 // returns 502 for transport-level errors, matching the previous behaviour.
 func (s *Server) writeAnthropicUpstreamError(w http.ResponseWriter, err error, start time.Time) {
+	var buildErr *payloadBuildError
+	if errors.As(err, &buildErr) {
+		log.Error().Err(buildErr).Msg("Payload build error")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write(gwerrors.AnthropicErrorResponse(buildErr.Error(), "invalid_request_error"))
+		s.debugLogger.FlushOnError(http.StatusBadRequest, buildErr.Error())
+		return
+	}
 	duration := time.Since(start)
 	var httpErr *backendpkg.HTTPError
 	if errors.As(err, &httpErr) {
@@ -286,8 +282,10 @@ func (s *Server) handleAnthropicNonStreaming(
 		Msg("HTTP 200 - POST /v1/messages (non-streaming) - completed")
 
 	// Log the response for debug and mark request as successful.
-	if respBody, err := json.Marshal(anthropicResp); err == nil {
-		s.debugLogger.LogModifiedChunk(respBody)
+	if s.debugLogger.Enabled() {
+		if respBody, err := json.Marshal(anthropicResp); err == nil {
+			s.debugLogger.LogModifiedChunk(respBody)
+		}
 	}
 	s.debugLogger.DiscardBuffers()
 

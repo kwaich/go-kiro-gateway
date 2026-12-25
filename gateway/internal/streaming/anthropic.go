@@ -122,8 +122,8 @@ func StreamToAnthropic(w http.ResponseWriter, events <-chan KiroEvent, opts Anth
 		textBlockStarted     bool
 		textBlockIndex       int
 
-		fullContent         string
-		fullThinkingContent string
+		fullContent         strings.Builder
+		fullThinkingContent strings.Builder
 		contextUsagePct     float64
 		toolCallsFromStream []ToolCallInfo
 
@@ -221,7 +221,7 @@ func StreamToAnthropic(w http.ResponseWriter, events <-chan KiroEvent, opts Anth
 				continue
 			}
 
-			fullContent += event.Content
+			fullContent.WriteString(event.Content)
 
 			// Close any previous block before transitioning to regular content.
 			closeActiveToolBlock()
@@ -245,7 +245,7 @@ func StreamToAnthropic(w http.ResponseWriter, events <-chan KiroEvent, opts Anth
 				continue
 			}
 
-			fullThinkingContent += event.ThinkingContent
+			fullThinkingContent.WriteString(event.ThinkingContent)
 			closeActiveToolBlock()
 
 			if opts.ThinkingHandlingMode == thinking.AsReasoningContent {
@@ -356,7 +356,7 @@ func StreamToAnthropic(w http.ResponseWriter, events <-chan KiroEvent, opts Anth
 					"stop_sequence": nil,
 				},
 				"usage": map[string]any{
-					"output_tokens": tokenizer.CountTokens(fullContent + fullThinkingContent),
+					"output_tokens": tokenizer.CountTokens(fullContent.String() + fullThinkingContent.String()),
 				},
 			})
 			writeSSEEvent(w, flusher, "message_stop", map[string]any{
@@ -374,7 +374,7 @@ func StreamToAnthropic(w http.ResponseWriter, events <-chan KiroEvent, opts Anth
 	closeActiveToolBlock()
 
 	// Parse bracket-style tool calls from accumulated content.
-	bracketCalls := parser.ParseBracketToolCalls(fullContent)
+	bracketCalls := parser.ParseBracketToolCalls(fullContent.String())
 	allToolCalls := mergeAndDeduplicateToolCalls(toolCallsFromStream, bracketCalls)
 
 	// Close thinking block if still open.
@@ -433,7 +433,7 @@ func StreamToAnthropic(w http.ResponseWriter, events <-chan KiroEvent, opts Anth
 	}
 
 	// Calculate output tokens.
-	outputTokens := tokenizer.CountTokens(fullContent + fullThinkingContent)
+	outputTokens := tokenizer.CountTokens(fullContent.String() + fullThinkingContent.String())
 
 	// Recalculate input tokens from context usage if available.
 	if contextUsagePct > 0 && opts.MaxInputTokens > 0 {

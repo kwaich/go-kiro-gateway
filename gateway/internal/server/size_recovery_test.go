@@ -3,25 +3,33 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	backendpkg "github.com/chasedputnam/go-kiro-gateway/gateway/internal/backend"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/config"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/converter"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/debug"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/streaming"
+	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/tokenizer"
 )
 
 // fakeBackend returns a content-length (or custom) error for the first failN
 // calls, then a successful (closed) event channel.
 type fakeBackend struct {
-	calls int
-	failN int
-	errFn func() error
+	calls   int
+	failN   int
+	errFn   func() error
+	lastReq *backendpkg.Request
 }
 
-func (f *fakeBackend) Complete(_ context.Context, _ *backendpkg.Request) (<-chan streaming.KiroEvent, error) {
+func (f *fakeBackend) Complete(_ context.Context, req *backendpkg.Request) (<-chan streaming.KiroEvent, error) {
 	f.calls++
+	f.lastReq = req
 	if f.calls <= f.failN {
 		return nil, f.errFn()
 	}
@@ -167,5 +175,166 @@ func TestCompleteWithSizeRecovery_NonContentLengthErrorNotRetried(t *testing.T) 
 	}
 	if fb.calls != 1 {
 		t.Errorf("expected exactly 1 backend call (no retry), got %d", fb.calls)
+	}
+}
+
+func TestCompleteWithSizeRecovery_TrimsHistoryAndMatchesTokenEstimate(t *testing.T) {
+	fb := &fakeBackend{}
+	s := newBudgetTestServer(fb, 1)
+	s.config.MinInputTokenBudget = 100
+	s.config.InputTokenBudgetRatio = 1.0
+
+	var messages []converter.UnifiedMessage
+	for i := 0; i < 20; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		messages = append(messages, converter.UnifiedMessage{
+			Role:    role,
+			Content: fmt.Sprintf("message %02d: %s", i, strings.Repeat("hello world ", 15)),
+		})
+	}
+	tools := []converter.UnifiedTool{
+		{
+			Name:        "search",
+			Description: "Search documents.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string"},
+				},
+			},
+		},
+	}
+	sysPrompt := "You are a helpful coding assistant."
+
+	// Pick a budget that forces dropping oldest messages while keeping several.
+	fullTokens := tokenizer.EstimatePromptTokensFromMessages(messages, tools) + tokenizer.CountTokens(sysPrompt)
+	budget := fullTokens / 2
+
+	p := baseParams()
+	p.Messages = messages
+	p.Tools = tools
+	p.SystemPrompt = sysPrompt
+	p.MaxInputTokens = budget
+
+	_, gotTokens, err := s.completeWithSizeRecovery(context.Background(), p)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Find exact expected kept slice and verify token count parity.
+	kept, dropped := converter.FitMessagesToBudget(messages, tools, sysPrompt, budget, func(m []converter.UnifiedMessage, tl []converter.UnifiedTool, sp string) int {
+		return tokenizer.EstimatePromptTokensFromMessages(m, tl) + tokenizer.CountTokens(sp)
+	})
+	if !dropped {
+		t.Fatal("expected history to be trimmed")
+	}
+	wantTokens := tokenizer.EstimatePromptTokensFromMessages(kept, tools) + tokenizer.CountTokens(appendHistoryTrimNotice(sysPrompt))
+	if gotTokens != wantTokens {
+		t.Errorf("returned inputTokens = %d, want %d", gotTokens, wantTokens)
+	}
+}
+
+func TestCompleteWithSizeRecovery_ReturnsPayloadBuildError(t *testing.T) {
+	fb := &fakeBackend{}
+	s := newBudgetTestServer(fb, 2)
+
+	p := baseParams()
+	p.Messages = nil // triggers BuildKiroPayload "no messages to send"
+
+	_, _, err := s.completeWithSizeRecovery(context.Background(), p)
+	if err == nil {
+		t.Fatal("expected error for empty messages")
+	}
+	var buildErr *payloadBuildError
+	if !errors.As(err, &buildErr) {
+		t.Errorf("expected *payloadBuildError, got %T: %v", err, err)
+	}
+	if fb.calls != 0 {
+		t.Errorf("expected 0 backend calls on payload build error, got %d", fb.calls)
+	}
+}
+
+func TestWriteUpstreamError_PayloadBuildErrorReturns400(t *testing.T) {
+	s := newBudgetTestServer(&fakeBackend{}, 0)
+	buildErr := &payloadBuildError{err: errors.New("no messages to send")}
+
+	cases := []struct {
+		name string
+		fn   func(w http.ResponseWriter)
+	}{
+		{"openai", func(w http.ResponseWriter) { s.writeOpenAIUpstreamError(w, buildErr, time.Now()) }},
+		{"anthropic", func(w http.ResponseWriter) { s.writeAnthropicUpstreamError(w, buildErr, time.Now()) }},
+		{"responses", func(w http.ResponseWriter) { s.writeResponsesUpstreamError(w, buildErr, time.Now()) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			tc.fn(rr)
+			if rr.Code != http.StatusBadRequest {
+				t.Errorf("%s: status = %d, want %d (body=%s)", tc.name, rr.Code, http.StatusBadRequest, rr.Body.String())
+			}
+			if !strings.Contains(rr.Body.String(), "no messages to send") {
+				t.Errorf("%s: body %q missing error message", tc.name, rr.Body.String())
+			}
+		})
+	}
+}
+
+// BenchmarkCompleteWithSizeRecovery_LargeHistory measures warm-cache steady-state
+// performance across repeated multi-turn requests (the pre-timer call warms the
+// package-global tokenCache with identical messages and tool schemas).
+func BenchmarkCompleteWithSizeRecovery_LargeHistory(b *testing.B) {
+	fb := &fakeBackend{}
+	s := newBudgetTestServer(fb, 0)
+	s.config.InputTokenBudgetRatio = 0.85
+	s.config.MinInputTokenBudget = 1000
+
+	messages := make([]converter.UnifiedMessage, 300)
+	for i := range messages {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		messages[i] = converter.UnifiedMessage{
+			Role:    role,
+			Content: fmt.Sprintf("turn %03d: %s", i, strings.Repeat("The quick brown fox jumps over the lazy dog. ", 25)),
+		}
+	}
+	tools := make([]converter.UnifiedTool, 10)
+	for i := range tools {
+		tools[i] = converter.UnifiedTool{
+			Name:        fmt.Sprintf("tool_%d", i),
+			Description: "A sample tool used for benchmarking payload sizing and trimming.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"arg1": map[string]any{"type": "string", "description": "first argument"},
+					"arg2": map[string]any{"type": "integer", "description": "second argument"},
+				},
+			},
+		}
+	}
+	sysPrompt := strings.Repeat("Follow repository conventions and keep answers concise. ", 20)
+
+	// Force ~30 messages to be trimmed on every iteration.
+	total := tokenizer.EstimatePromptTokensFromMessages(messages, tools) + tokenizer.CountTokens(sysPrompt)
+	maxWindow := int(float64(total) * 0.9 / 0.85)
+
+	p := baseParams()
+	p.Messages = messages
+	p.Tools = tools
+	p.SystemPrompt = sysPrompt
+	p.MaxInputTokens = maxWindow
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := s.completeWithSizeRecovery(ctx, p); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

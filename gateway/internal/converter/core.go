@@ -430,6 +430,12 @@ func processToolsWithLongDescriptions(tools []UnifiedTool, maxLen int) ([]Unifie
 	return processed, toolDoc
 }
 
+// ValidateToolNames checks that every tool name is at most 64 characters.
+// Returns a descriptive error listing all violations.
+func ValidateToolNames(tools []UnifiedTool) error {
+	return validateToolNames(tools)
+}
+
 // validateToolNames checks that every tool name is at most 64 characters.
 // Returns a descriptive error listing all violations.
 func validateToolNames(tools []UnifiedTool) error {

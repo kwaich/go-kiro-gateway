@@ -10,6 +10,8 @@
 // oldest messages first while always preserving the most recent turn.
 package converter
 
+import "sort"
+
 // TokenEstimator estimates the input-token cost of a set of messages, tools,
 // and system prompt. The tokenizer package provides the concrete
 // implementation; it is injected here to avoid an import cycle (tokenizer
@@ -26,7 +28,8 @@ type TokenEstimator func(messages []UnifiedMessage, tools []UnifiedTool, systemP
 //   - tools:       tool definitions sent with the request (fixed overhead)
 //   - systemPrompt: the assembled system prompt (fixed overhead)
 //   - budgetTokens: the maximum allowed estimated input tokens
-//   - estimate:    the token-estimation function
+//   - estimate:    the token-estimation function (must be monotonically
+//     non-increasing as oldest messages are dropped)
 //
 // Returns the (possibly shortened) message slice and a bool indicating whether
 // any messages were dropped. When budgetTokens <= 0, or when there is at most
@@ -44,12 +47,64 @@ func FitMessagesToBudget(
 		return messages, false
 	}
 
-	dropped := false
-	// Drop the oldest message while over budget and more than the final
-	// message remains. The final message (the current turn) is always kept.
-	for len(messages) > 1 && estimate(messages, tools, systemPrompt) > budgetTokens {
-		messages = messages[1:]
-		dropped = true
+	if estimate(messages, tools, systemPrompt) <= budgetTokens {
+		return messages, false
 	}
-	return messages, dropped
+
+	// Binary search for the smallest number of dropped oldest messages (start
+	// in [1, len(messages)-1]) that fits within budgetTokens. The final
+	// message (the current turn) is always kept.
+	idx := sort.Search(len(messages)-1, func(i int) bool {
+		return estimate(messages[i+1:], tools, systemPrompt) <= budgetTokens
+	})
+	start := idx + 1
+	if start >= len(messages) {
+		start = len(messages) - 1
+	}
+	return messages[start:], true
+}
+
+// FitMessagesByCost drops the oldest messages in O(N) time using precomputed
+// per-message costs. If totalFromSum is non-nil it converts the sum of kept
+// message costs into the total request token count (allowing callers to apply
+// fixed overhead and correction factors without re-tokenizing).
+//
+// Always preserves at least the final message when len(messages) > 0, and
+// returns the kept slice, whether any messages were dropped, and the final
+// computed token count.
+func FitMessagesByCost(
+	messages []UnifiedMessage,
+	msgCosts []int,
+	budgetTokens int,
+	totalFromSum func(keptSum int) int,
+) ([]UnifiedMessage, bool, int) {
+	if len(messages) == 0 {
+		return messages, false, 0
+	}
+	if len(msgCosts) != len(messages) {
+		return messages, false, 0
+	}
+
+	rawSum := 0
+	for _, c := range msgCosts {
+		rawSum += c
+	}
+
+	eval := func(s int) int {
+		if totalFromSum != nil {
+			return totalFromSum(s)
+		}
+		return s
+	}
+
+	if budgetTokens <= 0 || len(messages) <= 1 {
+		return messages, false, eval(rawSum)
+	}
+
+	start := 0
+	for start < len(messages)-1 && eval(rawSum) > budgetTokens {
+		rawSum -= msgCosts[start]
+		start++
+	}
+	return messages[start:], start > 0, eval(rawSum)
 }

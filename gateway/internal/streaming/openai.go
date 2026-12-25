@@ -89,8 +89,8 @@ func StreamToOpenAI(w http.ResponseWriter, events <-chan KiroEvent, opts OpenAIS
 	firstChunk := true
 
 	var (
-		fullContent         string
-		fullThinkingContent string
+		fullContent         strings.Builder
+		fullThinkingContent strings.Builder
 		contextUsagePct     float64
 		usageCredits        *float64
 		toolCallsFromStream []ToolCallInfo
@@ -141,7 +141,7 @@ func StreamToOpenAI(w http.ResponseWriter, events <-chan KiroEvent, opts OpenAIS
 				continue
 			}
 
-			fullContent += event.Content
+			fullContent.WriteString(event.Content)
 
 			delta := map[string]any{"content": event.Content}
 			if firstChunk {
@@ -156,7 +156,7 @@ func StreamToOpenAI(w http.ResponseWriter, events <-chan KiroEvent, opts OpenAIS
 				continue
 			}
 
-			fullThinkingContent += event.ThinkingContent
+			fullThinkingContent.WriteString(event.ThinkingContent)
 
 			var delta map[string]any
 			if opts.ThinkingHandlingMode == thinking.AsReasoningContent {
@@ -239,10 +239,11 @@ func StreamToOpenAI(w http.ResponseWriter, events <-chan KiroEvent, opts OpenAIS
 			// what happened, then terminate cleanly with finish_reason + [DONE].
 			errMsg := fmt.Sprintf("\n\n[Gateway error: %v]", event.Error)
 			writeOpenAIChunk(w, flusher, completionID, createdTime, opts.Model, map[string]any{"content": errMsg}, nil)
+			errCompletionTokens := tokenizer.CountTokens(fullContent.String() + fullThinkingContent.String())
 			writeOpenAIFinalChunk(w, flusher, completionID, createdTime, opts.Model, "stop", map[string]any{
 				"prompt_tokens":     0,
-				"completion_tokens": tokenizer.CountTokens(fullContent + fullThinkingContent),
-				"total_tokens":      tokenizer.CountTokens(fullContent + fullThinkingContent),
+				"completion_tokens": errCompletionTokens,
+				"total_tokens":      errCompletionTokens,
 			})
 			fmt.Fprintf(w, "data: [DONE]\n\n")
 			flusher.Flush()
@@ -258,7 +259,7 @@ func StreamToOpenAI(w http.ResponseWriter, events <-chan KiroEvent, opts OpenAIS
 	finishStreamedToolCall()
 
 	// Parse bracket-style tool calls from accumulated content.
-	bracketCalls := parser.ParseBracketToolCalls(fullContent)
+	bracketCalls := parser.ParseBracketToolCalls(fullContent.String())
 	allToolCalls := mergeAndDeduplicateToolCalls(toolCallsFromStream, bracketCalls)
 
 	// Determine finish_reason.
@@ -299,7 +300,7 @@ func StreamToOpenAI(w http.ResponseWriter, events <-chan KiroEvent, opts OpenAIS
 	}
 
 	// Calculate token usage.
-	completionTokens := tokenizer.CountTokens(fullContent + fullThinkingContent)
+	completionTokens := tokenizer.CountTokens(fullContent.String() + fullThinkingContent.String())
 	promptTokens := opts.InputTokens
 	totalTokens := promptTokens + completionTokens
 

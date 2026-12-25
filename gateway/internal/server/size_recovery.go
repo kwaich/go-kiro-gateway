@@ -5,7 +5,7 @@
 //
 //  1. Proactive: computeInputBudget derives a per-request input-token budget
 //     from the model's context window, and completeWithSizeRecovery trims the
-//     oldest history (via converter.FitMessagesToBudget) before sending.
+//     oldest history (via converter.FitMessagesByCost) before sending.
 //
 //  2. Reactive: when the API still returns a content-length rejection (the
 //     token estimate is approximate), completeWithSizeRecovery shrinks the
@@ -76,11 +76,15 @@ func (s *Server) computeInputBudget(maxInputTokens, reserveTokens int) int {
 	return budget
 }
 
-// estimateInputTokens estimates the input-token cost of a message set, tools,
-// and system prompt using the tokenizer package.
-func estimateInputTokens(messages []converter.UnifiedMessage, tools []converter.UnifiedTool, systemPrompt string) int {
-	return tokenizer.EstimatePromptTokensFromMessages(messages, tools) + tokenizer.CountTokens(systemPrompt)
+// payloadBuildError wraps errors returned by converter.BuildKiroPayload so
+// route handlers can return HTTP 400 instead of treating them as 502 upstream
+// errors.
+type payloadBuildError struct {
+	err error
 }
+
+func (e *payloadBuildError) Error() string { return e.err.Error() }
+func (e *payloadBuildError) Unwrap() error { return e.err }
 
 // isContentLengthError reports whether err is a Kiro API rejection caused by
 // the request exceeding the content-length threshold.
@@ -111,16 +115,38 @@ func (s *Server) completeWithSizeRecovery(
 	budget := s.computeInputBudget(p.MaxInputTokens, p.ReserveTokens)
 	maxAttempts := s.config.PayloadSizeMaxRetries + 1
 
+	// Precompute per-message raw token costs and fixed overhead once so
+	// history trimming and retries avoid O(N*K) re-tokenization.
+	msgRawCosts := make([]int, len(p.Messages))
+	for i, msg := range p.Messages {
+		msgRawCosts[i] = tokenizer.CountSingleMessageRawTokens(msg)
+	}
+	toolsTokens := tokenizer.CountToolsTokens(p.Tools)
+	baseSysTokens := tokenizer.CountTokens(p.SystemPrompt)
+	var (
+		trimmedSysPrompt     string
+		trimmedSysTokens     int
+		trimmedSysCalculated bool
+	)
+	totalFromSum := func(rawSum int) int {
+		return toolsTokens + baseSysTokens + tokenizer.ApplyClaudeCorrectionFactor(rawSum+3)
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		messages := p.Messages
+		messages, dropped, inputTokens := converter.FitMessagesByCost(
+			p.Messages, msgRawCosts, budget, totalFromSum,
+		)
 		systemPrompt := p.SystemPrompt
 
-		if trimmed, dropped := converter.FitMessagesToBudget(
-			p.Messages, p.Tools, p.SystemPrompt, budget, estimateInputTokens,
-		); dropped {
-			messages = trimmed
-			systemPrompt = appendHistoryTrimNotice(p.SystemPrompt)
+		if dropped {
+			if !trimmedSysCalculated {
+				trimmedSysPrompt = appendHistoryTrimNotice(p.SystemPrompt)
+				trimmedSysTokens = tokenizer.CountTokens(trimmedSysPrompt)
+				trimmedSysCalculated = true
+			}
+			systemPrompt = trimmedSysPrompt
+			inputTokens = inputTokens - baseSysTokens + trimmedSysTokens
 			log.Warn().
 				Int("attempt", attempt).
 				Int("budget_tokens", budget).
@@ -142,14 +168,14 @@ func (s *Server) completeWithSizeRecovery(
 			Cfg:            s.config,
 		})
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, &payloadBuildError{err: err}
 		}
 
-		inputTokens := estimateInputTokens(messages, p.Tools, systemPrompt)
-
-		// Log the payload that is actually being sent (post-trim).
-		if kiroBody, mErr := json.Marshal(payloadResult.Payload); mErr == nil {
-			s.debugLogger.LogKiroRequestBody(kiroBody)
+		// Log the payload that is actually being sent (post-trim) when debug logging is enabled.
+		if s.debugLogger != nil && s.debugLogger.Enabled() {
+			if kiroBody, mErr := json.Marshal(payloadResult.Payload); mErr == nil {
+				s.debugLogger.LogKiroRequestBody(kiroBody)
+			}
 		}
 
 		events, err := s.backend.Complete(ctx, &backendpkg.Request{
@@ -173,7 +199,7 @@ func (s *Server) completeWithSizeRecovery(
 			return nil, 0, err
 		}
 
-		// Shrink the budget ~30% so FitMessagesToBudget drops more next time.
+		// Shrink the budget ~30% so FitMessagesByCost drops more next time.
 		newBudget := budget * 7 / 10
 		if newBudget < s.config.MinInputTokenBudget {
 			newBudget = s.config.MinInputTokenBudget

@@ -1,7 +1,10 @@
 package tokenizer
 
 import (
+	"fmt"
 	"math"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/converter"
@@ -446,5 +449,150 @@ func TestCountTokens_UsesRealEncoding(t *testing.T) {
 	got := CountTokens("hello world")
 	if got < 1 || got > 10 {
 		t.Errorf("CountTokens(\"hello world\") = %d, expected a small positive number", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Per-message raw counting, chunking, and cache safety
+// ---------------------------------------------------------------------------
+
+func TestCountSingleMessageRawTokens_MatchesCountMessageTokens(t *testing.T) {
+	msgs := []converter.UnifiedMessage{
+		{Role: "user", Content: "Hello, how are you doing today?"},
+		{
+			Role:    "assistant",
+			Content: "Let me check the weather.",
+			ToolCalls: []map[string]any{
+				{
+					"id": "call_1",
+					"function": map[string]any{
+						"name":      "get_weather",
+						"arguments": `{"location":"Seattle"}`,
+					},
+				},
+			},
+		},
+		{
+			Role:    "user",
+			Content: "Here is the output.",
+			ToolResults: []map[string]any{
+				{
+					"tool_use_id": "call_1",
+					"content":     "72F and sunny in Seattle.",
+				},
+			},
+			Images: []converter.UnifiedImage{
+				{MediaType: "image/png", Data: "base64"},
+			},
+		},
+	}
+
+	rawSum := 0
+	for _, msg := range msgs {
+		rawSum += CountSingleMessageRawTokens(msg)
+	}
+	want := CountMessageTokens(msgs)
+	got := ApplyClaudeCorrectionFactor(rawSum + 3)
+	if got != want {
+		t.Errorf("ApplyClaudeCorrectionFactor(sum+3) = %d, want CountMessageTokens = %d", got, want)
+	}
+}
+
+func TestCountTokens_ChunkedLongStringsAndUTF8(t *testing.T) {
+	unbrokenASCII := strings.Repeat("aB3+/=", 3500) // ~21 KB unbroken base64-like run
+	cjk := strings.Repeat("你好世界测试文本", 1000)         // ~24 KB multi-byte UTF-8 without spaces
+
+	asciiCount := CountTokens(unbrokenASCII)
+	asciiCount2 := CountTokens(unbrokenASCII)
+	if asciiCount <= 0 {
+		t.Errorf("expected positive token count for long ASCII string, got %d", asciiCount)
+	}
+	if asciiCount != asciiCount2 {
+		t.Errorf("expected deterministic count for long ASCII string, got %d and %d", asciiCount, asciiCount2)
+	}
+	if longASCII := CountTokens(unbrokenASCII + unbrokenASCII); longASCII <= asciiCount {
+		t.Errorf("expected longer ASCII string (%d) > shorter (%d)", longASCII, asciiCount)
+	}
+
+	cjkCount := CountTokens(cjk)
+	cjkCount2 := CountTokens(cjk)
+	if cjkCount <= 0 {
+		t.Errorf("expected positive token count for long CJK string, got %d", cjkCount)
+	}
+	if cjkCount != cjkCount2 {
+		t.Errorf("expected deterministic count for long CJK string, got %d and %d", cjkCount, cjkCount2)
+	}
+	if longCJK := CountTokens(cjk + cjk); longCJK <= cjkCount {
+		t.Errorf("expected longer CJK string (%d) > shorter (%d)", longCJK, cjkCount)
+	}
+}
+
+func TestCountTokens_ConcurrentCacheSafety(t *testing.T) {
+	const workers = 16
+	const iters = 50
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				shared := strings.Repeat("concurrent cache test phrase ", 3)
+				unique := fmt.Sprintf("worker-%d-iter-%d-%s", id, i, shared)
+				if n := CountTokens(shared); n <= 0 {
+					t.Errorf("unexpected count %d for shared text", n)
+				}
+				if n := CountTokens(unique); n <= 0 {
+					t.Errorf("unexpected count %d for unique text", n)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+
+func TestCountTokens_CacheGenerationRolloverAndInvalidUTF8(t *testing.T) {
+	var c tokenCountCache
+	firstKey := makeTokenCacheKey(strings.Repeat("gen0-entry-", 5))
+	c.set(firstKey, 42)
+
+	// Fill generation 0 to trigger rollover into prev.
+	for i := 0; i < maxTokenCacheGenSize; i++ {
+		k := makeTokenCacheKey(fmt.Sprintf("fill-gen0-%05d-padding-padding-padding", i))
+		c.set(k, i)
+	}
+	if n, ok := c.get(firstKey); !ok || n != 42 {
+		t.Fatalf("expected firstKey in prev generation after 1st rollover, got (%d, %v)", n, ok)
+	}
+
+	// Fill generation 1 to evict prev (firstKey).
+	for i := 0; i < maxTokenCacheGenSize; i++ {
+		k := makeTokenCacheKey(fmt.Sprintf("fill-gen1-%05d-padding-padding-padding", i))
+		c.set(k, i+10000)
+	}
+	if _, ok := c.get(firstKey); ok {
+		t.Fatal("expected firstKey to be evicted after 2nd rollover")
+	}
+
+	// Invalid UTF-8 continuation-byte run must finish quickly without O(N*1024) backtracking.
+	e := getEncoding()
+	if e == nil {
+		t.Fatal("encoding unavailable")
+	}
+	invalid := strings.Repeat("\x80", 4096)
+	if n := encodeOrdinaryChunked(e, invalid); n <= 0 {
+		t.Fatalf("expected positive token count for invalid UTF-8 run, got %d", n)
+	}
+}
+
+func BenchmarkCountTokens_LongUnbrokenRun(b *testing.B) {
+	e := getEncoding()
+	if e == nil {
+		b.Fatal("encoding unavailable")
+	}
+	sample := strings.Repeat("aB3+/=", 5462) // ~32 KB unbroken run
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = encodeOrdinaryChunked(e, sample)
 	}
 }

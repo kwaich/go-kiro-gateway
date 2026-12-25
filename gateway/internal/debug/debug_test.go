@@ -22,6 +22,10 @@ func TestNoopLogger_ProducesNoFiles(t *testing.T) {
 	dir := t.TempDir()
 	dl := NewDebugLogger("off", dir)
 
+	if dl.Enabled() {
+		t.Error("off mode logger should report Enabled() == false")
+	}
+
 	dl.PrepareNewRequest()
 	dl.LogRequestBody([]byte(`{"model":"test"}`))
 	dl.LogKiroRequestBody([]byte(`{"payload":"test"}`))
@@ -383,6 +387,62 @@ func TestMiddleware_RestoresRequestBody(t *testing.T) {
 	}
 }
 
+func TestDebugLogger_Enabled(t *testing.T) {
+	if NewDebugLogger("off", t.TempDir()).Enabled() {
+		t.Error("off mode should not be enabled")
+	}
+	if !NewDebugLogger("errors", t.TempDir()).Enabled() {
+		t.Error("errors mode should be enabled")
+	}
+	if !NewDebugLogger("all", t.TempDir()).Enabled() {
+		t.Error("all mode should be enabled")
+	}
+}
+
+func TestMiddleware_NoopSkipsBodyBuffering(t *testing.T) {
+	mw := Middleware(NewDebugLogger("off", ""))
+	origBody := strings.NewReader(`{"model":"test"}`)
+
+	var handlerCalled bool
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := readAll(r.Body)
+		if err != nil {
+			t.Fatalf("downstream read failed: %v", err)
+		}
+		if string(body) != `{"model":"test"}` {
+			t.Errorf("downstream body = %q, want original", body)
+		}
+		handlerCalled = true
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", origBody)
+	origReqBody := req.Body
+	var seenBody any
+	mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenBody = r.Body
+	})).ServeHTTP(httptest.NewRecorder(), req)
+	if seenBody != origReqBody {
+		t.Error("noop middleware should pass request body through untouched without buffering")
+	}
+
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"test"}`)))
+	if !handlerCalled {
+		t.Error("handler did not execute")
+	}
+
+	// nil logger must also pass through safely without panicking.
+	nilReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"nil"}`))
+	nilOrigBody := nilReq.Body
+	var nilSeenBody any
+	Middleware(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nilSeenBody = r.Body
+	})).ServeHTTP(httptest.NewRecorder(), nilReq)
+	if nilSeenBody != nilOrigBody {
+		t.Error("nil middleware should pass request body through untouched")
+	}
+}
+
 // =========================================================================
 // Test helpers
 // =========================================================================
@@ -414,6 +474,7 @@ type recordingLogger struct {
 	requestBody    []byte
 }
 
+func (r *recordingLogger) Enabled() bool                { return true }
 func (r *recordingLogger) PrepareNewRequest()           { r.preparedCalled = true }
 func (r *recordingLogger) LogRequestBody(body []byte)   { r.requestBody = body }
 func (r *recordingLogger) LogKiroRequestBody(_ []byte)  {}

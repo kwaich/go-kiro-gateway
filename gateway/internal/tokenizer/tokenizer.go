@@ -11,7 +11,9 @@ package tokenizer
 
 import (
 	"encoding/json"
+	"hash/maphash"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/converter"
 	tiktoken "github.com/pkoukk/tiktoken-go"
@@ -25,6 +27,75 @@ const ClaudeCorrectionFactor = 1.15
 
 // encodingName is the tiktoken encoding used for all token counts.
 const encodingName = "cl100k_base"
+
+// Chunking and cache bounds:
+//   - maxEncodeChunkBytes caps the input length passed to tiktoken-go's
+//     EncodeOrdinary so its O(L^2) bytePairMerge cannot blow up on long
+//     unbroken runs (base64, CJK, minified JSON, separator lines).
+//   - chunkSplitWindow is the trailing window searched for ASCII whitespace
+//     before falling back to a UTF-8 rune boundary.
+//   - minCacheTextLen avoids caching very short strings where lookup costs
+//     nearly as much as encoding.
+//   - maxTokenCacheGenSize bounds each generation of the two-generation cache.
+const (
+	maxEncodeChunkBytes  = 1024
+	chunkSplitWindow     = 128
+	minCacheTextLen      = 32
+	maxTokenCacheGenSize = 4096
+)
+
+type tokenCacheKey struct {
+	h1     uint64
+	h2     uint64
+	length int
+}
+
+var (
+	cacheSeed1 = maphash.MakeSeed()
+	cacheSeed2 = maphash.MakeSeed()
+	tokenCache tokenCountCache
+)
+
+type tokenCountCache struct {
+	mu   sync.RWMutex
+	curr map[tokenCacheKey]int
+	prev map[tokenCacheKey]int
+}
+
+func makeTokenCacheKey(text string) tokenCacheKey {
+	return tokenCacheKey{
+		h1:     maphash.String(cacheSeed1, text),
+		h2:     maphash.String(cacheSeed2, text),
+		length: len(text),
+	}
+}
+
+func (c *tokenCountCache) get(k tokenCacheKey) (int, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if n, ok := c.curr[k]; ok {
+		return n, true
+	}
+	if n, ok := c.prev[k]; ok {
+		return n, true
+	}
+	return 0, false
+}
+
+func (c *tokenCountCache) set(k tokenCacheKey, count int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.curr == nil {
+		c.curr = make(map[tokenCacheKey]int, 256)
+	}
+	if len(c.curr) >= maxTokenCacheGenSize {
+		c.prev = c.curr
+		c.curr = make(map[tokenCacheKey]int, 256)
+	}
+	c.curr[k] = count
+}
 
 // ---------------------------------------------------------------------------
 // Lazy-initialised singleton encoding
@@ -54,6 +125,58 @@ func getEncoding() *tiktoken.Tiktoken {
 // Public API
 // ---------------------------------------------------------------------------
 
+// encodeOrdinaryChunked tokenizes text using EncodeOrdinary while bounding
+// each piece to maxEncodeChunkBytes so tiktoken-go's O(L^2) bytePairMerge
+// cannot spike on long unbroken runs. Strings <= maxEncodeChunkBytes are
+// encoded in a single exact call.
+func encodeOrdinaryChunked(e *tiktoken.Tiktoken, text string) int {
+	if len(text) <= maxEncodeChunkBytes {
+		return len(e.EncodeOrdinary(text))
+	}
+
+	total := 0
+	for pos := 0; pos < len(text); {
+		end := pos + maxEncodeChunkBytes
+		if end >= len(text) {
+			end = len(text)
+		} else {
+			minSplit := end - chunkSplitWindow
+			if minSplit < pos {
+				minSplit = pos
+			}
+			split := -1
+			for i := end - 1; i >= minSplit; i-- {
+				switch text[i] {
+				case ' ', '\n', '\r', '\t':
+					split = i + 1
+				}
+				if split != -1 {
+					break
+				}
+			}
+			if split != -1 {
+				end = split
+			} else {
+				origEnd := end
+				minUTF8 := end - (utf8.UTFMax - 1)
+				if minUTF8 < pos {
+					minUTF8 = pos
+				}
+				for end > minUTF8 && !utf8.RuneStart(text[end]) {
+					end--
+				}
+				if !utf8.RuneStart(text[end]) {
+					end = origEnd
+				}
+			}
+		}
+
+		total += len(e.EncodeOrdinary(text[pos:end]))
+		pos = end
+	}
+	return total
+}
+
 // CountTokens returns the approximate number of tokens in text using the
 // cl100k_base encoding. If the encoding is unavailable a rough character-
 // based estimate is returned instead (~4 chars per token).
@@ -62,12 +185,23 @@ func CountTokens(text string) int {
 		return 0
 	}
 
-	if e := getEncoding(); e != nil {
-		return len(e.Encode(text, nil, nil))
+	e := getEncoding()
+	if e == nil {
+		// Fallback: ~4 characters per token for English.
+		return len(text)/4 + 1
 	}
 
-	// Fallback: ~4 characters per token for English.
-	return len(text)/4 + 1
+	if len(text) >= minCacheTextLen {
+		key := makeTokenCacheKey(text)
+		if n, ok := tokenCache.get(key); ok {
+			return n
+		}
+		n := encodeOrdinaryChunked(e, text)
+		tokenCache.set(key, n)
+		return n
+	}
+
+	return encodeOrdinaryChunked(e, text)
 }
 
 // ApplyClaudeCorrectionFactor multiplies rawTokens by the Claude correction
@@ -103,6 +237,48 @@ func EstimatePromptTokensFromMessages(messages []converter.UnifiedMessage, tools
 	return CountMessageTokens(messages) + CountToolsTokens(tools)
 }
 
+// CountSingleMessageRawTokens counts the approximate raw (pre-correction)
+// tokens in a single unified message, including its per-message role and
+// delimiter overhead.
+func CountSingleMessageRawTokens(msg converter.UnifiedMessage) int {
+	// ~4 tokens per message for role and delimiters.
+	total := 4
+
+	// Role token (short string, no correction).
+	total += CountTokens(msg.Role)
+
+	// Content tokens.
+	total += CountTokens(msg.Content)
+
+	// Tool calls.
+	for _, tc := range msg.ToolCalls {
+		total += 4 // service tokens per tool call
+		if funcMap, ok := tc["function"].(map[string]any); ok {
+			if name, ok := funcMap["name"].(string); ok {
+				total += CountTokens(name)
+			}
+			if args, ok := funcMap["arguments"].(string); ok {
+				total += CountTokens(args)
+			}
+		}
+	}
+
+	// Tool results.
+	for _, tr := range msg.ToolResults {
+		if id, ok := tr["tool_use_id"].(string); ok {
+			total += CountTokens(id)
+		}
+		if content, ok := tr["content"].(string); ok {
+			total += CountTokens(content)
+		}
+	}
+
+	// Images: ~100 tokens each (average estimate).
+	total += len(msg.Images) * 100
+
+	return total
+}
+
 // CountMessageTokens counts the approximate number of tokens in a slice of
 // unified messages. It accounts for per-message overhead (role, delimiters)
 // and applies the Claude correction factor to the total.
@@ -112,42 +288,8 @@ func CountMessageTokens(messages []converter.UnifiedMessage) int {
 	}
 
 	total := 0
-
 	for _, msg := range messages {
-		// ~4 tokens per message for role and delimiters.
-		total += 4
-
-		// Role token (short string, no correction).
-		total += CountTokens(msg.Role)
-
-		// Content tokens.
-		total += CountTokens(msg.Content)
-
-		// Tool calls.
-		for _, tc := range msg.ToolCalls {
-			total += 4 // service tokens per tool call
-			if funcMap, ok := tc["function"].(map[string]any); ok {
-				if name, ok := funcMap["name"].(string); ok {
-					total += CountTokens(name)
-				}
-				if args, ok := funcMap["arguments"].(string); ok {
-					total += CountTokens(args)
-				}
-			}
-		}
-
-		// Tool results.
-		for _, tr := range msg.ToolResults {
-			if id, ok := tr["tool_use_id"].(string); ok {
-				total += CountTokens(id)
-			}
-			if content, ok := tr["content"].(string); ok {
-				total += CountTokens(content)
-			}
-		}
-
-		// Images: ~100 tokens each (average estimate).
-		total += len(msg.Images) * 100
+		total += CountSingleMessageRawTokens(msg)
 	}
 
 	// Final service tokens.

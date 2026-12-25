@@ -23,6 +23,12 @@ var loggedEndpoints = map[string]bool{
 // The middleware only activates for API endpoints defined in loggedEndpoints.
 // Flush/discard operations are handled by route handlers and error handlers.
 func Middleware(dl DebugLogger) func(http.Handler) http.Handler {
+	if dl == nil || !dl.Enabled() {
+		return func(next http.Handler) http.Handler {
+			return next
+		}
+	}
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Skip non-API endpoints.

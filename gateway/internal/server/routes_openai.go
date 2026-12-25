@@ -127,20 +127,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pre-validate payload construction (tool-name limits, message shape).
-	// The actual — and possibly history-trimmed — payload is rebuilt inside
-	// completeWithSizeRecovery.
-	if _, err := converter.BuildKiroPayload(converter.BuildKiroPayloadOptions{
-		Messages:       converted.Messages,
-		SystemPrompt:   converted.SystemPrompt,
-		ModelID:        modelID,
-		Tools:          converted.Tools,
-		ConversationID: conversationID,
-		ProfileARN:     profileARN,
-		InjectThinking: true,
-		Effort:         converted.ReasoningEffort,
-		Cfg:            s.config,
-	}); err != nil {
+	// Fast-fail tool-name limit validation before tokenizing and building the
+	// actual — possibly history-trimmed — payload inside completeWithSizeRecovery.
+	if err := converter.ValidateToolNames(converted.Tools); err != nil {
 		log.Error().Err(err).Msg("Payload build error")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
@@ -194,6 +183,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 // upstream request. It forwards the upstream status for *HTTPError and returns
 // 502 for transport-level errors, matching the previous behaviour.
 func (s *Server) writeOpenAIUpstreamError(w http.ResponseWriter, err error, start time.Time) {
+	var buildErr *payloadBuildError
+	if errors.As(err, &buildErr) {
+		log.Error().Err(buildErr).Msg("Payload build error")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write(gwerrors.OpenAIErrorResponse(buildErr.Error(), "invalid_request_error", "conversion_error"))
+		s.debugLogger.FlushOnError(http.StatusBadRequest, buildErr.Error())
+		return
+	}
 	duration := time.Since(start)
 	var httpErr *backendpkg.HTTPError
 	if errors.As(err, &httpErr) {
@@ -298,8 +296,10 @@ func (s *Server) handleOpenAINonStreaming(
 		Msg("HTTP 200 - POST /v1/chat/completions (non-streaming) - completed")
 
 	// Log the response for debug and mark request as successful.
-	if respBody, err := json.Marshal(openAIResp); err == nil {
-		s.debugLogger.LogModifiedChunk(respBody)
+	if s.debugLogger.Enabled() {
+		if respBody, err := json.Marshal(openAIResp); err == nil {
+			s.debugLogger.LogModifiedChunk(respBody)
+		}
 	}
 	s.debugLogger.DiscardBuffers()
 

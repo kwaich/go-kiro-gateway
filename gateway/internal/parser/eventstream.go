@@ -15,7 +15,10 @@
 // content events and detects truncated tool call arguments.
 package parser
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // Event type constants identify the kind of each parsed event.
 const (
@@ -102,7 +105,7 @@ func ParseEventStream(data []byte) ([]KiroStreamEvent, []byte) {
 		var earliestType string
 
 		for _, p := range knownPatterns {
-			pos := indexOf(text, p.prefix)
+			pos := strings.Index(text, p.prefix)
 			if pos != -1 && (earliestPos == -1 || pos < earliestPos) {
 				earliestPos = pos
 				earliestType = p.eventType
@@ -472,25 +475,6 @@ func findMatchingBrace(text string, startPos int) int {
 		}
 	}
 
-	return -1
-}
-
-// indexOf returns the index of the first occurrence of substr in s,
-// or -1 if not found. This is a simple wrapper around strings.Index
-// without importing the strings package.
-func indexOf(s, substr string) int {
-	n := len(substr)
-	if n == 0 {
-		return 0
-	}
-	if n > len(s) {
-		return -1
-	}
-	for i := 0; i <= len(s)-n; i++ {
-		if s[i:i+n] == substr {
-			return i
-		}
-	}
 	return -1
 }
 

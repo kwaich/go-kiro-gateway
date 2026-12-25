@@ -307,24 +307,53 @@ func parseKiroStreamInternal(ctx context.Context, r io.Reader, opts StreamOption
 		err error
 	}
 
+	// Use a single persistent reader goroutine for the duration of the stream
+	// instead of spawning a new goroutine and channel on every Read call.
+	// The reader only touches buf between receiving it on readReqCh and
+	// replying on readResCh, so buf is never shared concurrently.
+	readReqCh := make(chan []byte)
+	readResCh := make(chan readResult, 1)
+	stopReader := make(chan struct{})
+	defer close(stopReader)
+
+	go func() {
+		for {
+			select {
+			case b := <-readReqCh:
+				select {
+				case <-stopReader:
+					return
+				default:
+				}
+				n, err := r.Read(b)
+				readResCh <- readResult{n, err}
+				if err != nil {
+					return
+				}
+			case <-stopReader:
+				return
+			}
+		}
+	}()
+
 	for {
 		// Check parent context.
 		if ctx.Err() != nil {
 			return
 		}
 
-		// Read with timeout awareness.
-		resultCh := make(chan readResult, 1)
-		go func() {
-			n, err := r.Read(buf)
-			resultCh <- readResult{n, err}
-		}()
+		// Dispatch next read to the persistent reader goroutine.
+		select {
+		case readReqCh <- buf:
+		case <-ctx.Done():
+			return
+		}
 
 		var rr readResult
 		if !firstTokenReceived {
 			// Wait with first-token timeout.
 			select {
-			case rr = <-resultCh:
+			case rr = <-readResCh:
 				// Got data or EOF.
 			case <-firstTokenCtx.Done():
 				// First token timeout expired.
@@ -339,7 +368,7 @@ func parseKiroStreamInternal(ctx context.Context, r io.Reader, opts StreamOption
 		} else {
 			// After first token, just wait for data or parent context.
 			select {
-			case rr = <-resultCh:
+			case rr = <-readResCh:
 			case <-ctx.Done():
 				return
 			}
