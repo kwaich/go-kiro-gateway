@@ -1148,3 +1148,26 @@ func TestLoad_InvalidDefaultEffortIgnored(t *testing.T) {
 		t.Errorf("DefaultEffort = %q, want empty for invalid value", cfg.DefaultEffort)
 	}
 }
+
+func TestLoad_ClampsMaxRetriesAndNegativeRefreshThreshold(t *testing.T) {
+	clearConfigEnvVars(t)
+	setCredentialSource(t)
+
+	origArgs := os.Args
+	os.Args = []string{"gateway"}
+	defer func() { os.Args = origArgs }()
+
+	t.Setenv("MAX_RETRIES", "0")
+	t.Setenv("TOKEN_REFRESH_THRESHOLD", "-60")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() returned unexpected error: %v", err)
+	}
+	if cfg.MaxRetries != 1 {
+		t.Errorf("MaxRetries = %d, want 1", cfg.MaxRetries)
+	}
+	if cfg.TokenRefreshThreshold != 0 {
+		t.Errorf("TokenRefreshThreshold = %v, want 0", cfg.TokenRefreshThreshold)
+	}
+}

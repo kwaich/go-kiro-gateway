@@ -166,7 +166,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		ModelID:        modelID,
 		ConversationID: conversationID,
 		ProfileARN:     profileARN,
-		InjectThinking: true,
+		InjectThinking: thinkingConfig == nil || thinkingConfig.Type != "disabled",
 		Thinking:       thinkingConfig,
 		Effort:         effort,
 		Model:          model,
@@ -274,6 +274,11 @@ func (s *Server) handleAnthropicNonStreaming(
 	start time.Time,
 ) {
 	collected := streaming.CollectFullResponse(events)
+
+	if collected.Err != nil {
+		s.writeAnthropicUpstreamError(w, collected.Err, start)
+		return
+	}
 
 	anthropicResp := streaming.BuildAnthropicResponse(collected, streaming.AnthropicNonStreamOptions{
 		Model:                model,

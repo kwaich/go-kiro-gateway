@@ -584,6 +584,52 @@ func TestCountTokens_CacheGenerationRolloverAndInvalidUTF8(t *testing.T) {
 	}
 }
 
+func TestCountSingleMessageRawTokens_MapArgumentsAndNonStringToolResult(t *testing.T) {
+	msg := converter.UnifiedMessage{
+		Role: "assistant",
+		ToolCalls: []map[string]any{
+			{
+				"id":   "toolu_1",
+				"type": "function",
+				"function": map[string]any{
+					"name": "write_file",
+					"arguments": map[string]any{
+						"path":    "/tmp/example.txt",
+						"content": strings.Repeat("hello world ", 200),
+					},
+				},
+			},
+		},
+		ToolResults: []map[string]any{
+			{
+				"tool_use_id": "toolu_1",
+				"content": []any{
+					map[string]any{"type": "text", "text": strings.Repeat("result token ", 150)},
+				},
+			},
+		},
+	}
+
+	got := CountSingleMessageRawTokens(msg)
+	if got < 300 {
+		t.Errorf("CountSingleMessageRawTokens = %d, want >= 300 for map tool_use args and structured tool_result", got)
+	}
+}
+
+func TestEncodeOrdinaryChunked_PreservesLeadingSpaceAcrossSplit(t *testing.T) {
+	e := getEncoding()
+	if e == nil {
+		t.Fatal("encoding unavailable")
+	}
+	// Construct text slightly over 1024 bytes with spaces in the split window.
+	text := strings.Repeat("hello world ", 110)
+	want := len(e.EncodeOrdinary(text))
+	got := encodeOrdinaryChunked(e, text)
+	if got != want {
+		t.Errorf("encodeOrdinaryChunked = %d, want exact %d", got, want)
+	}
+}
+
 func BenchmarkCountTokens_LongUnbrokenRun(b *testing.B) {
 	e := getEncoding()
 	if e == nil {

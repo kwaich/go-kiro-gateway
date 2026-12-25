@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 
@@ -43,18 +44,29 @@ func Auth(proxyAPIKey string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			route, protected := protectedRoutes[r.URL.Path]
+			if !protected && strings.HasPrefix(r.URL.Path, "/v1/") {
+				// Protect any /v1/* route by default with OpenAI Bearer auth.
+				protected = true
+				route = apiKeyRoute{}
+			}
 			if !protected {
 				next.ServeHTTP(w, r)
+				return
+			}
+
+			// Fail closed if the configured proxy API key is empty.
+			if proxyAPIKey == "" {
+				writeAuthError(w, route.useAnthropicError)
 				return
 			}
 
 			// Extract the API key from the request.
 			key := extractBearerToken(r)
 			if key == "" && route.acceptXAPIKey {
-				key = r.Header.Get("x-api-key")
+				key = strings.TrimSpace(r.Header.Get("x-api-key"))
 			}
 
-			if key != proxyAPIKey {
+			if subtle.ConstantTimeCompare([]byte(key), []byte(proxyAPIKey)) != 1 {
 				writeAuthError(w, route.useAnthropicError)
 				return
 			}
@@ -72,7 +84,7 @@ func extractBearerToken(r *http.Request) string {
 		return ""
 	}
 	const prefix = "Bearer "
-	if !strings.HasPrefix(auth, prefix) {
+	if len(auth) < len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
 		return ""
 	}
 	return strings.TrimSpace(auth[len(prefix):])

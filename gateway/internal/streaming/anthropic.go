@@ -21,7 +21,6 @@ import (
 
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/parser"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/thinking"
-	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/tokenizer"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 )
@@ -356,7 +355,7 @@ func StreamToAnthropic(w http.ResponseWriter, events <-chan KiroEvent, opts Anth
 					"stop_sequence": nil,
 				},
 				"usage": map[string]any{
-					"output_tokens": tokenizer.CountTokens(fullContent.String() + fullThinkingContent.String()),
+					"output_tokens": calculateOutputTokens(fullContent.String(), fullThinkingContent.String(), toolCallsFromStream),
 				},
 			})
 			writeSSEEvent(w, flusher, "message_stop", map[string]any{
@@ -433,12 +432,10 @@ func StreamToAnthropic(w http.ResponseWriter, events <-chan KiroEvent, opts Anth
 	}
 
 	// Calculate output tokens.
-	outputTokens := tokenizer.CountTokens(fullContent.String() + fullThinkingContent.String())
+	outputTokens := calculateOutputTokens(fullContent.String(), fullThinkingContent.String(), toolCallsFromStream)
 
 	// Recalculate input tokens from context usage if available.
-	if contextUsagePct > 0 && opts.MaxInputTokens > 0 {
-		inputTokens = tokenizer.CalculatePromptTokens(outputTokens, contextUsagePct/100, opts.MaxInputTokens)
-	}
+	inputTokens = resolvePromptTokens(inputTokens, outputTokens, contextUsagePct, opts.MaxInputTokens)
 
 	// Determine stop reason.
 	stopReason := "end_turn"

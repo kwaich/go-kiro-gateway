@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -38,13 +39,41 @@ func (s *Server) handleListModels(w http.ResponseWriter, _ *http.Request) {
 	modelIDs := s.resolver.GetAvailableModels()
 
 	data := make([]map[string]any, 0, len(modelIDs))
+	created := time.Now().Unix()
 	for _, id := range modelIDs {
-		data = append(data, map[string]any{
+		entry := map[string]any{
 			"id":       id,
 			"object":   "model",
-			"created":  time.Now().Unix(),
+			"created":  created,
 			"owned_by": "anthropic",
-		})
+		}
+		info := s.cache.Get(id)
+		if info == nil {
+			info = s.cache.Get(s.resolver.Resolve(id).InternalID)
+		}
+		if info != nil {
+			if info.MaxInputTokens > 0 {
+				entry["context_window"] = info.MaxInputTokens
+			}
+			if info.MaxOutputTokens > 0 {
+				entry["max_output_tokens"] = info.MaxOutputTokens
+			}
+			if len(info.SupportedInputTypes) > 0 {
+				inputs := make([]string, 0, len(info.SupportedInputTypes))
+				for _, t := range info.SupportedInputTypes {
+					lower := strings.ToLower(strings.TrimSpace(t))
+					if lower == "text" || lower == "image" {
+						inputs = append(inputs, lower)
+					}
+				}
+				if len(inputs) > 0 {
+					entry["capabilities"] = map[string]any{
+						"input": inputs,
+					}
+				}
+			}
+		}
+		data = append(data, entry)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -164,6 +193,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	streamCtx, cancelStream := context.WithCancel(r.Context())
 	defer cancelStream()
 
+	effort := ""
+	if converter.ValidEffort(converted.ReasoningEffort) {
+		effort = converted.ReasoningEffort
+	}
+
 	// Build the payload within an input-token budget and send it: trims oldest
 	// history proactively and retries on CONTENT_LENGTH_EXCEEDS_THRESHOLD.
 	events, inputTokens, err := s.completeWithSizeRecovery(streamCtx, sizeRecoveryParams{
@@ -174,7 +208,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		ConversationID: conversationID,
 		ProfileARN:     profileARN,
 		InjectThinking: true,
-		Effort:         converted.ReasoningEffort,
+		Effort:         effort,
 		Model:          model,
 		KiroURL:        kiroURL,
 		Stream:         stream,

@@ -11,9 +11,11 @@ import (
 	"time"
 
 	backendpkg "github.com/chasedputnam/go-kiro-gateway/gateway/internal/backend"
+	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/cache"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/config"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/converter"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/debug"
+	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/models"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/streaming"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/tokenizer"
 )
@@ -79,9 +81,44 @@ func baseParams() sizeRecoveryParams {
 
 func TestComputeInputBudget_RatioAndReserve(t *testing.T) {
 	s := newBudgetTestServer(&fakeBackend{}, 2)
-	got := s.computeInputBudget(200000, 4000) // 0.85*200000 - 4000
-	if want := 166000; got != want {
-		t.Errorf("computeInputBudget = %d, want %d", got, want)
+	// ratioBudget = 0.85 * 200000 = 170000; max - reserve = 196000 -> min is 170000 (no double reserve).
+	if got := s.computeInputBudget(200000, 4000); got != 170000 {
+		t.Errorf("computeInputBudget(200000, 4000) = %d, want 170000", got)
+	}
+	// ratioBudget = 170000; max - reserve = 72000 -> min is 72000.
+	if got := s.computeInputBudget(200000, 128000); got != 72000 {
+		t.Errorf("computeInputBudget(200000, 128000) = %d, want 72000", got)
+	}
+	// Negative reserve is clamped to 0.
+	if got := s.computeInputBudget(200000, -50000); got != 170000 {
+		t.Errorf("computeInputBudget(200000, -50000) = %d, want 170000", got)
+	}
+}
+
+func TestCompleteWithSizeRecovery_CapsReserveAtMaxOutputTokens(t *testing.T) {
+	fb := &fakeBackend{}
+	s := newBudgetTestServer(fb, 0)
+	c := cache.New(time.Hour)
+	c.Update([]models.ModelInfo{{
+		ModelID:         "claude-sonnet-5.5",
+		MaxInputTokens:  200000,
+		MaxOutputTokens: 64000,
+	}})
+	s.cache = c
+
+	// With reserve capped at 64000, budget = min(170000, 200000-64000) = 136000 (not floored to 8000).
+	p := baseParams()
+	p.ModelID = "claude-sonnet-5.5"
+	p.MaxInputTokens = 200000
+	p.ReserveTokens = 199000
+	p.Messages = []converter.UnifiedMessage{
+		{Role: "user", Content: strings.Repeat("word ", 500)},
+		{Role: "assistant", Content: "ok"},
+		{Role: "user", Content: "continue"},
+	}
+	_, _, err := s.completeWithSizeRecovery(context.Background(), p)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -134,7 +171,14 @@ func TestCompleteWithSizeRecovery_RetriesThenSucceeds(t *testing.T) {
 	fb := &fakeBackend{failN: 2, errFn: contentLengthErr} // fail twice, succeed on 3rd
 	s := newBudgetTestServer(fb, 2)                       // 2 retries → 3 attempts
 
-	events, _, err := s.completeWithSizeRecovery(context.Background(), baseParams())
+	p := baseParams()
+	p.Messages = []converter.UnifiedMessage{
+		{Role: "user", Content: "first"},
+		{Role: "assistant", Content: "reply"},
+		{Role: "user", Content: "second"},
+	}
+
+	events, _, err := s.completeWithSizeRecovery(context.Background(), p)
 	if err != nil {
 		t.Fatalf("expected success after retries, got error: %v", err)
 	}
@@ -150,7 +194,14 @@ func TestCompleteWithSizeRecovery_ExhaustsRetries(t *testing.T) {
 	fb := &fakeBackend{failN: 99, errFn: contentLengthErr} // always fail
 	s := newBudgetTestServer(fb, 2)                        // 3 attempts total
 
-	_, _, err := s.completeWithSizeRecovery(context.Background(), baseParams())
+	p := baseParams()
+	p.Messages = []converter.UnifiedMessage{
+		{Role: "user", Content: "first"},
+		{Role: "assistant", Content: "reply"},
+		{Role: "user", Content: "second"},
+	}
+
+	_, _, err := s.completeWithSizeRecovery(context.Background(), p)
 	if err == nil {
 		t.Fatal("expected error after exhausting retries")
 	}
@@ -160,6 +211,39 @@ func TestCompleteWithSizeRecovery_ExhaustsRetries(t *testing.T) {
 	if fb.calls != 3 {
 		t.Errorf("expected 3 backend calls (1 + 2 retries), got %d", fb.calls)
 	}
+}
+
+func TestCompleteWithSizeRecovery_ShortCircuitsIdenticalRetry(t *testing.T) {
+	t.Run("single message", func(t *testing.T) {
+		fb := &fakeBackend{failN: 99, errFn: contentLengthErr}
+		s := newBudgetTestServer(fb, 2)
+		_, _, err := s.completeWithSizeRecovery(context.Background(), baseParams())
+		if !isContentLengthError(err) {
+			t.Fatalf("expected content-length error, got %v", err)
+		}
+		if fb.calls != 1 {
+			t.Errorf("expected 1 call for single-message payload, got %d", fb.calls)
+		}
+	})
+
+	t.Run("budget already at floor", func(t *testing.T) {
+		fb := &fakeBackend{failN: 99, errFn: contentLengthErr}
+		s := newBudgetTestServer(fb, 2)
+		p := baseParams()
+		p.MaxInputTokens = 1000 // floored at MinInputTokenBudget=8000
+		p.Messages = []converter.UnifiedMessage{
+			{Role: "user", Content: "first"},
+			{Role: "assistant", Content: "reply"},
+			{Role: "user", Content: "second"},
+		}
+		_, _, err := s.completeWithSizeRecovery(context.Background(), p)
+		if !isContentLengthError(err) {
+			t.Fatalf("expected content-length error, got %v", err)
+		}
+		if fb.calls != 1 {
+			t.Errorf("expected 1 call when budget is already at floor, got %d", fb.calls)
+		}
+	})
 }
 
 func TestCompleteWithSizeRecovery_NonContentLengthErrorNotRetried(t *testing.T) {
@@ -210,7 +294,7 @@ func TestCompleteWithSizeRecovery_TrimsHistoryAndMatchesTokenEstimate(t *testing
 	sysPrompt := "You are a helpful coding assistant."
 
 	// Pick a budget that forces dropping oldest messages while keeping several.
-	fullTokens := tokenizer.EstimatePromptTokensFromMessages(messages, tools) + tokenizer.CountTokens(sysPrompt)
+	fullTokens := tokenizer.EstimatePromptTokensFromMessages(messages, tools) + tokenizer.ApplyClaudeCorrectionFactor(tokenizer.CountTokens(sysPrompt))
 	budget := fullTokens / 2
 
 	p := baseParams()
@@ -226,12 +310,12 @@ func TestCompleteWithSizeRecovery_TrimsHistoryAndMatchesTokenEstimate(t *testing
 
 	// Find exact expected kept slice and verify token count parity.
 	kept, dropped := converter.FitMessagesToBudget(messages, tools, sysPrompt, budget, func(m []converter.UnifiedMessage, tl []converter.UnifiedTool, sp string) int {
-		return tokenizer.EstimatePromptTokensFromMessages(m, tl) + tokenizer.CountTokens(sp)
+		return tokenizer.EstimatePromptTokensFromMessages(m, tl) + tokenizer.ApplyClaudeCorrectionFactor(tokenizer.CountTokens(sp))
 	})
 	if !dropped {
 		t.Fatal("expected history to be trimmed")
 	}
-	wantTokens := tokenizer.EstimatePromptTokensFromMessages(kept, tools) + tokenizer.CountTokens(appendHistoryTrimNotice(sysPrompt))
+	wantTokens := tokenizer.EstimatePromptTokensFromMessages(kept, tools) + tokenizer.ApplyClaudeCorrectionFactor(tokenizer.CountTokens(appendHistoryTrimNotice(sysPrompt)))
 	if gotTokens != wantTokens {
 		t.Errorf("returned inputTokens = %d, want %d", gotTokens, wantTokens)
 	}

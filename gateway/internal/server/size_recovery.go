@@ -69,7 +69,16 @@ func (s *Server) computeInputBudget(maxInputTokens, reserveTokens int) int {
 	if maxInputTokens <= 0 {
 		maxInputTokens = s.config.DefaultMaxInputTokens
 	}
-	budget := int(float64(maxInputTokens)*s.config.InputTokenBudgetRatio) - reserveTokens
+	if reserveTokens < 0 {
+		reserveTokens = 0
+	}
+	ratioBudget := int(float64(maxInputTokens) * s.config.InputTokenBudgetRatio)
+	budget := ratioBudget
+	if reserveTokens > 0 {
+		if reserveBudget := maxInputTokens - reserveTokens; reserveBudget < budget {
+			budget = reserveBudget
+		}
+	}
 	if budget < s.config.MinInputTokenBudget {
 		budget = s.config.MinInputTokenBudget
 	}
@@ -112,7 +121,13 @@ func (s *Server) completeWithSizeRecovery(
 	ctx context.Context,
 	p sizeRecoveryParams,
 ) (<-chan streaming.KiroEvent, int, error) {
-	budget := s.computeInputBudget(p.MaxInputTokens, p.ReserveTokens)
+	reserveTokens := p.ReserveTokens
+	if s.cache != nil {
+		if info := s.cache.Get(p.ModelID); info != nil && info.MaxOutputTokens > 0 && reserveTokens > info.MaxOutputTokens {
+			reserveTokens = info.MaxOutputTokens
+		}
+	}
+	budget := s.computeInputBudget(p.MaxInputTokens, reserveTokens)
 	maxAttempts := s.config.PayloadSizeMaxRetries + 1
 
 	// Precompute per-message raw token costs and fixed overhead once so
@@ -122,7 +137,7 @@ func (s *Server) completeWithSizeRecovery(
 		msgRawCosts[i] = tokenizer.CountSingleMessageRawTokens(msg)
 	}
 	toolsTokens := tokenizer.CountToolsTokens(p.Tools)
-	baseSysTokens := tokenizer.CountTokens(p.SystemPrompt)
+	baseSysTokens := tokenizer.ApplyClaudeCorrectionFactor(tokenizer.CountTokens(p.SystemPrompt))
 	var (
 		trimmedSysPrompt     string
 		trimmedSysTokens     int
@@ -142,7 +157,7 @@ func (s *Server) completeWithSizeRecovery(
 		if dropped {
 			if !trimmedSysCalculated {
 				trimmedSysPrompt = appendHistoryTrimNotice(p.SystemPrompt)
-				trimmedSysTokens = tokenizer.CountTokens(trimmedSysPrompt)
+				trimmedSysTokens = tokenizer.ApplyClaudeCorrectionFactor(tokenizer.CountTokens(trimmedSysPrompt))
 				trimmedSysCalculated = true
 			}
 			systemPrompt = trimmedSysPrompt
@@ -203,6 +218,9 @@ func (s *Server) completeWithSizeRecovery(
 		newBudget := budget * 7 / 10
 		if newBudget < s.config.MinInputTokenBudget {
 			newBudget = s.config.MinInputTokenBudget
+		}
+		if len(messages) <= 1 || newBudget >= budget {
+			return nil, 0, err
 		}
 		log.Warn().
 			Int("attempt", attempt).

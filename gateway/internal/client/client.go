@@ -166,33 +166,48 @@ func (c *kiroHTTPClient) RequestWithRetry(ctx context.Context, method, reqURL st
 		case resp.StatusCode == http.StatusOK:
 			return resp, nil
 
-		case resp.StatusCode == http.StatusForbidden:
-			// 403 — force token refresh and retry.
+		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+			// 401/403 — force token refresh and retry if attempts remain.
 			drainAndClose(resp)
-			log.Debug().Int("attempt", attempt+1).Int("max", maxRetries).Msg("Received 403, refreshing token")
-			if refreshErr := c.auth.ForceRefresh(ctx); refreshErr != nil {
-				log.Debug().Err(refreshErr).Msg("Token refresh failed")
+			lastErr = fmt.Errorf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+			if attempt == maxRetries-1 {
+				continue
 			}
-			lastErr = fmt.Errorf("HTTP 403 Forbidden")
+			log.Debug().Int("status", resp.StatusCode).Int("attempt", attempt+1).Int("max", maxRetries).Msg("Auth rejected, refreshing token")
+			var refreshErr error
+			if cr, ok := c.auth.(tokenConditionalRefresher); ok {
+				refreshErr = cr.ForceRefreshIfToken(ctx, token)
+			} else {
+				refreshErr = c.auth.ForceRefresh(ctx)
+			}
+			if refreshErr != nil {
+				log.Warn().Err(refreshErr).Int("status", resp.StatusCode).Msg("Token refresh failed")
+			}
 			continue
 
 		case resp.StatusCode == http.StatusTooManyRequests:
-			// 429 — rate limited, exponential backoff.
+			// 429 — rate limited, exponential backoff if attempts remain.
 			drainAndClose(resp)
+			lastErr = fmt.Errorf("HTTP 429 Too Many Requests")
+			if attempt == maxRetries-1 {
+				continue
+			}
 			delay := c.backoffDelay(attempt)
 			log.Debug().Dur("delay", delay).Int("attempt", attempt+1).Int("max", maxRetries).Msg("Received 429, rate limited")
-			lastErr = fmt.Errorf("HTTP 429 Too Many Requests")
 			if err := sleepWithContext(ctx, delay); err != nil {
 				return nil, fmt.Errorf("retry interrupted: %w", err)
 			}
 			continue
 
 		case resp.StatusCode >= 500 && resp.StatusCode < 600:
-			// 5xx — server error, exponential backoff.
+			// 5xx — server error, exponential backoff if attempts remain.
 			drainAndClose(resp)
+			lastErr = fmt.Errorf("HTTP %d server error", resp.StatusCode)
+			if attempt == maxRetries-1 {
+				continue
+			}
 			delay := c.backoffDelay(attempt)
 			log.Debug().Int("status", resp.StatusCode).Dur("delay", delay).Int("attempt", attempt+1).Int("max", maxRetries).Msg("Server error, retrying")
-			lastErr = fmt.Errorf("HTTP %d server error", resp.StatusCode)
 			if err := sleepWithContext(ctx, delay); err != nil {
 				return nil, fmt.Errorf("retry interrupted: %w", err)
 			}
@@ -226,6 +241,18 @@ func (c *kiroHTTPClient) clientForRequest(stream bool) *http.Client {
 // Transport construction (proxy support)
 // ---------------------------------------------------------------------------
 
+// BuildTransport creates an *http.Transport with connection pooling and
+// optional proxy routing based on VPN_PROXY_URL configuration.
+func BuildTransport(cfg *config.Config) *http.Transport {
+	return buildTransport(cfg)
+}
+
+// tokenConditionalRefresher is optionally implemented by AuthManager to
+// deduplicate concurrent 401/403 token refreshes.
+type tokenConditionalRefresher interface {
+	ForceRefreshIfToken(ctx context.Context, failedToken string) error
+}
+
 // buildTransport creates an *http.Transport with connection pooling and
 // optional proxy routing based on VPN_PROXY_URL configuration.
 func buildTransport(cfg *config.Config) *http.Transport {
@@ -240,7 +267,7 @@ func buildTransport(cfg *config.Config) *http.Transport {
 		proxyURL := normalizeProxyURL(cfg.VPNProxyURL)
 		parsed, err := url.Parse(proxyURL)
 		if err != nil {
-			log.Warn().Str("proxy_url", cfg.VPNProxyURL).Err(err).Msg("Invalid VPN_PROXY_URL, connecting directly")
+			log.Warn().Err(err).Msg("Invalid VPN_PROXY_URL, connecting directly")
 			return transport
 		}
 
@@ -253,7 +280,7 @@ func buildTransport(cfg *config.Config) *http.Transport {
 			return parsed, nil
 		}
 
-		log.Debug().Str("proxy", proxyURL).Msg("Proxy configured (localhost excluded)")
+		log.Debug().Str("proxy", parsed.Redacted()).Msg("Proxy configured (localhost excluded)")
 	}
 
 	return transport

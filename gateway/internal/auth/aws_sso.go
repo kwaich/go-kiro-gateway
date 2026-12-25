@@ -101,6 +101,9 @@ func (r *awsSSORefresher) refresh(ctx context.Context, m *kiroAuthManager) (stri
 	if ssoRegion == "" {
 		ssoRegion = m.cfg.Region
 	}
+	if !isValidRegion(ssoRegion) {
+		return "", "", time.Time{}, fmt.Errorf("aws sso oidc refresh: invalid region %q", ssoRegion)
+	}
 	url := fmt.Sprintf(awsSSOOIDCURLTemplate, ssoRegion)
 
 	// Build JSON request body with camelCase field names matching the
@@ -125,16 +128,16 @@ func (r *awsSSORefresher) refresh(ctx context.Context, m *kiroAuthManager) (stri
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	// Use a dedicated client with a 30-second timeout (matching Python).
-	client := &http.Client{Timeout: 30 * time.Second}
+	// Use a dedicated client with a 30-second timeout honoring VPN_PROXY_URL.
+	client := authHTTPClient(m.cfg)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return "", "", time.Time{}, fmt.Errorf("aws sso oidc refresh: HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	// Read the full response body for error reporting.
-	respBody, err := io.ReadAll(resp.Body)
+	// Read bounded response body for parsing and error reporting.
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if err != nil {
 		return "", "", time.Time{}, fmt.Errorf("aws sso oidc refresh: read response body: %w", err)
 	}
@@ -146,7 +149,7 @@ func (r *awsSSORefresher) refresh(ctx context.Context, m *kiroAuthManager) (stri
 			log.Warn().Str("error", awsErr.Error).Str("description", awsErr.ErrorDescription).Msg("AWS SSO OIDC error details")
 		}
 		return "", "", time.Time{}, fmt.Errorf(
-			"aws sso oidc refresh: server returned HTTP %d: %s", resp.StatusCode, string(respBody))
+			"aws sso oidc refresh: server returned HTTP %d: %s", resp.StatusCode, truncateErrBody(respBody))
 	}
 
 	// Parse response JSON.
@@ -159,19 +162,17 @@ func (r *awsSSORefresher) refresh(ctx context.Context, m *kiroAuthManager) (stri
 		return "", "", time.Time{}, fmt.Errorf("aws sso oidc refresh: response does not contain accessToken")
 	}
 
-	// Calculate expiration with a 60-second safety buffer (matching Python).
-	expiresIn := refreshResp.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = 3600 // default 1 hour
+	expiresAt := computeTokenExpiry(refreshResp.ExpiresIn)
+
+	effectiveRefreshToken := refreshResp.RefreshToken
+	if effectiveRefreshToken == "" {
+		effectiveRefreshToken = m.refreshToken
 	}
-	expiresAt := time.Now().UTC().Truncate(time.Second).Add(
-		time.Duration(expiresIn-60) * time.Second,
-	)
 
 	log.Info().Str("expires_at", expiresAt.Format(time.RFC3339)).Msg("Token refreshed via AWS SSO OIDC")
 
 	// Persist refreshed tokens back to the credential source.
-	saveRefreshedTokens(m, refreshResp.AccessToken, refreshResp.RefreshToken, expiresAt)
+	saveRefreshedTokens(m, refreshResp.AccessToken, effectiveRefreshToken, expiresAt)
 
 	return refreshResp.AccessToken, refreshResp.RefreshToken, expiresAt, nil
 }

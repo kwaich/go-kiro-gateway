@@ -834,3 +834,24 @@ func TestConvertOpenAIRequest_ReasoningEffortPassedThrough(t *testing.T) {
 		t.Errorf("ReasoningEffort = %q, want %q", res.ReasoningEffort, "high")
 	}
 }
+
+func TestConvertOpenAIRequest_DeveloperRoleExtractedToSystemPrompt(t *testing.T) {
+	req := models.ChatCompletionRequest{
+		Model: "claude-sonnet-4",
+		Messages: []models.ChatMessage{
+			{Role: "developer", Content: "Always answer concisely."},
+			{Role: "user", Content: "Hello"},
+		},
+	}
+
+	res, err := ConvertOpenAIRequest(req, testCfg())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.SystemPrompt != "Always answer concisely." {
+		t.Errorf("SystemPrompt = %q, want %q", res.SystemPrompt, "Always answer concisely.")
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Role != "user" {
+		t.Errorf("expected only user message in Messages, got %+v", res.Messages)
+	}
+}

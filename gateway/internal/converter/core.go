@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"github.com/rs/zerolog/log"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/config"
 )
@@ -138,12 +139,16 @@ func BuildKiroPayload(opts BuildKiroPayloadOptions) (*KiroPayloadResult, error) 
 	}
 
 	// 4. Strip tool content when no tools are defined.
+	maxToolResultLen := cfg.MaxToolResultContentLength
+	if maxToolResultLen <= 0 {
+		maxToolResultLen = 150000
+	}
 	if len(opts.Tools) == 0 {
-		stripped, had := stripAllToolContent(messages)
+		stripped, had := stripAllToolContent(messages, maxToolResultLen)
 		messages = stripped
 		_ = had
 	} else {
-		fixed, _ := ensureAssistantBeforeToolResults(messages)
+		fixed, _ := ensureAssistantBeforeToolResults(messages, maxToolResultLen)
 		messages = fixed
 	}
 
@@ -210,7 +215,7 @@ func BuildKiroPayload(opts BuildKiroPayloadOptions) (*KiroPayloadResult, error) 
 			Int("original_len", len(currentContent)).
 			Int("limit", cfg.MaxCurrentMessageLength).
 			Msg("current message content truncated to fit payload limit")
-		currentContent = currentContent[:cfg.MaxCurrentMessageLength] +
+		currentContent = truncateUTF8(currentContent, cfg.MaxCurrentMessageLength) +
 			"\n\n[API Limitation] Message content truncated at " +
 			fmt.Sprintf("%d", cfg.MaxCurrentMessageLength) +
 			" characters due to payload size limits."
@@ -565,7 +570,7 @@ func convertToolResultsToKiroFormat(results []map[string]any, maxLen int) []map[
 
 		if maxLen > 0 && len(contentText) > maxLen {
 			log.Debug().Str("tool_use_id", stringVal(tr, "tool_use_id")).Int("original", len(contentText)).Int("limit", maxLen).Msg("Tool result truncated")
-			contentText = contentText[:maxLen] +
+			contentText = truncateUTF8(contentText, maxLen) +
 				fmt.Sprintf("\n\n[API Limitation] Tool result truncated at %d characters due to payload size limits. "+
 					"Re-read or re-request the resource if you need the full content.", maxLen)
 		}
@@ -761,9 +766,29 @@ func toolCallsToText(toolCalls []map[string]any) string {
 	return strings.Join(parts, "\n\n")
 }
 
+// truncateUTF8 truncates s to at most maxBytes without splitting a multi-byte
+// UTF-8 rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	minEnd := maxBytes - (utf8.UTFMax - 1)
+	if minEnd < 0 {
+		minEnd = 0
+	}
+	for end > minEnd && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	if !utf8.RuneStart(s[end]) {
+		return s[:maxBytes]
+	}
+	return s[:end]
+}
+
 // toolResultsToText converts tool results to a human-readable text
-// representation.
-func toolResultsToText(toolResults []map[string]any) string {
+// representation, truncating each result to maxLen bytes when maxLen > 0.
+func toolResultsToText(toolResults []map[string]any, maxLen int) string {
 	if len(toolResults) == 0 {
 		return ""
 	}
@@ -773,6 +798,10 @@ func toolResultsToText(toolResults []map[string]any) string {
 		contentText := extractTextFromAny(tr["content"])
 		if contentText == "" {
 			contentText = "(empty result)"
+		} else if maxLen > 0 && len(contentText) > maxLen {
+			contentText = truncateUTF8(contentText, maxLen) +
+				fmt.Sprintf("\n\n[API Limitation] Tool result truncated at %d characters due to payload size limits. "+
+					"Re-read or re-request the resource if you need the full content.", maxLen)
 		}
 		toolUseID := stringVal(tr, "tool_use_id")
 
@@ -788,7 +817,7 @@ func toolResultsToText(toolResults []map[string]any) string {
 // stripAllToolContent converts all tool calls and tool results in messages
 // to text representation. Used when no tools are defined in the current
 // request — Kiro API rejects toolResults without tool definitions.
-func stripAllToolContent(messages []UnifiedMessage) ([]UnifiedMessage, bool) {
+func stripAllToolContent(messages []UnifiedMessage, maxToolResultLen int) ([]UnifiedMessage, bool) {
 	if len(messages) == 0 {
 		return nil, false
 	}
@@ -822,7 +851,7 @@ func stripAllToolContent(messages []UnifiedMessage) ([]UnifiedMessage, bool) {
 			}
 		}
 		if hasResults {
-			if t := toolResultsToText(msg.ToolResults); t != "" {
+			if t := toolResultsToText(msg.ToolResults, maxToolResultLen); t != "" {
 				contentParts = append(contentParts, t)
 			}
 		}
@@ -854,7 +883,7 @@ func stripAllToolContent(messages []UnifiedMessage) ([]UnifiedMessage, bool) {
 // tool_results has a preceding assistant message with tool_calls. When the
 // assistant message is missing, the orphaned tool_results are converted to
 // text to avoid Kiro API rejection.
-func ensureAssistantBeforeToolResults(messages []UnifiedMessage) ([]UnifiedMessage, bool) {
+func ensureAssistantBeforeToolResults(messages []UnifiedMessage, maxToolResultLen int) ([]UnifiedMessage, bool) {
 	if len(messages) == 0 {
 		return nil, false
 	}
@@ -884,7 +913,7 @@ func ensureAssistantBeforeToolResults(messages []UnifiedMessage) ([]UnifiedMessa
 		// Convert orphaned tool_results to text.
 		log.Debug().Int("count", len(msg.ToolResults)).Msg("Converting orphaned tool_results to text (no preceding assistant with tool_calls)")
 
-		trText := toolResultsToText(msg.ToolResults)
+		trText := toolResultsToText(msg.ToolResults, maxToolResultLen)
 		original := msg.Content
 		var newContent string
 		if original != "" && trText != "" {

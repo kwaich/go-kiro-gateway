@@ -644,3 +644,27 @@ func TestConvertResponsesRequest_FunctionCallOutputEmptyResult(t *testing.T) {
 		t.Errorf("content = %v, want '(empty result)'", tr["content"])
 	}
 }
+
+func TestConvertResponsesRequest_SystemAndDeveloperRolesExtractedToSystemPrompt(t *testing.T) {
+	items := []models.InputItem{
+		{Type: "message", Role: "system", Content: "Base instruction."},
+		{Type: "message", Role: "developer", Content: "Dev instruction."},
+		{Type: "message", Role: "user", Content: "Hello"},
+	}
+	req := models.ResponsesRequest{
+		Model:        "claude-sonnet-4",
+		Instructions: "Top instruction.",
+		Input:        inputItems(items),
+	}
+	result, err := ConvertResponsesRequest(req, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	wantSys := "Top instruction.\nBase instruction.\nDev instruction."
+	if result.SystemPrompt != wantSys {
+		t.Errorf("SystemPrompt = %q, want %q", result.SystemPrompt, wantSys)
+	}
+	if len(result.Messages) != 1 || result.Messages[0].Role != "user" {
+		t.Errorf("expected only user message, got %+v", result.Messages)
+	}
+}

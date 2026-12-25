@@ -148,7 +148,11 @@ func encodeOrdinaryChunked(e *tiktoken.Tiktoken, text string) int {
 			for i := end - 1; i >= minSplit; i-- {
 				switch text[i] {
 				case ' ', '\n', '\r', '\t':
-					split = i + 1
+					if i > pos {
+						split = i
+					} else {
+						split = i + 1
+					}
 				}
 				if split != -1 {
 					break
@@ -257,8 +261,15 @@ func CountSingleMessageRawTokens(msg converter.UnifiedMessage) int {
 			if name, ok := funcMap["name"].(string); ok {
 				total += CountTokens(name)
 			}
-			if args, ok := funcMap["arguments"].(string); ok {
-				total += CountTokens(args)
+			if args := funcMap["arguments"]; args != nil {
+				switch v := args.(type) {
+				case string:
+					total += CountTokens(v)
+				default:
+					if b, err := json.Marshal(v); err == nil {
+						total += CountTokens(string(b))
+					}
+				}
 			}
 		}
 	}
@@ -268,8 +279,15 @@ func CountSingleMessageRawTokens(msg converter.UnifiedMessage) int {
 		if id, ok := tr["tool_use_id"].(string); ok {
 			total += CountTokens(id)
 		}
-		if content, ok := tr["content"].(string); ok {
-			total += CountTokens(content)
+		if content := tr["content"]; content != nil {
+			switch v := content.(type) {
+			case string:
+				total += CountTokens(v)
+			default:
+				if b, err := json.Marshal(v); err == nil {
+					total += CountTokens(string(b))
+				}
+			}
 		}
 	}
 

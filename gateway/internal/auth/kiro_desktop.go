@@ -75,7 +75,14 @@ func (r *kiroDesktopRefresher) refresh(ctx context.Context, m *kiroAuthManager) 
 		return "", "", time.Time{}, fmt.Errorf("kiro desktop refresh: refresh token is not set")
 	}
 
-	url := fmt.Sprintf(kiroDesktopRefreshURLTemplate, m.cfg.Region)
+	region := m.desktopRegion
+	if region == "" {
+		region = m.cfg.Region
+	}
+	if !isValidRegion(region) {
+		return "", "", time.Time{}, fmt.Errorf("kiro desktop refresh: invalid region %q", region)
+	}
+	url := fmt.Sprintf(kiroDesktopRefreshURLTemplate, region)
 
 	// Build request body.
 	reqBody := kiroDesktopRefreshRequest{
@@ -95,23 +102,23 @@ func (r *kiroDesktopRefresher) refresh(ctx context.Context, m *kiroAuthManager) 
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("User-Agent", fmt.Sprintf("KiroIDE-0.7.45-%s", m.fingerprint))
 
-	// Use a dedicated client with a 30-second timeout (matching Python).
-	client := &http.Client{Timeout: 30 * time.Second}
+	// Use a dedicated client with a 30-second timeout honoring VPN_PROXY_URL.
+	client := authHTTPClient(m.cfg)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return "", "", time.Time{}, fmt.Errorf("kiro desktop refresh: HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	// Read the full response body for error reporting.
-	respBody, err := io.ReadAll(resp.Body)
+	// Read bounded response body for parsing and error reporting.
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if err != nil {
 		return "", "", time.Time{}, fmt.Errorf("kiro desktop refresh: read response body: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		return "", "", time.Time{}, fmt.Errorf(
-			"kiro desktop refresh: server returned HTTP %d: %s", resp.StatusCode, string(respBody))
+			"kiro desktop refresh: server returned HTTP %d: %s", resp.StatusCode, truncateErrBody(respBody))
 	}
 
 	// Parse response JSON.
@@ -124,24 +131,22 @@ func (r *kiroDesktopRefresher) refresh(ctx context.Context, m *kiroAuthManager) 
 		return "", "", time.Time{}, fmt.Errorf("kiro desktop refresh: response does not contain accessToken")
 	}
 
-	// Calculate expiration with a 60-second safety buffer (matching Python).
-	expiresIn := refreshResp.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = 3600 // default 1 hour
-	}
-	expiresAt := time.Now().UTC().Truncate(time.Second).Add(
-		time.Duration(expiresIn-60) * time.Second,
-	)
+	expiresAt := computeTokenExpiry(refreshResp.ExpiresIn)
 
 	// Update profile ARN if the server returned one.
 	if refreshResp.ProfileARN != "" {
 		m.profileARN = refreshResp.ProfileARN
 	}
 
+	effectiveRefreshToken := refreshResp.RefreshToken
+	if effectiveRefreshToken == "" {
+		effectiveRefreshToken = m.refreshToken
+	}
+
 	log.Info().Str("expires_at", expiresAt.Format(time.RFC3339)).Msg("Token refreshed via Kiro Desktop Auth")
 
 	// Persist refreshed tokens back to the credential source.
-	saveRefreshedTokens(m, refreshResp.AccessToken, refreshResp.RefreshToken, expiresAt)
+	saveRefreshedTokens(m, refreshResp.AccessToken, effectiveRefreshToken, expiresAt)
 
 	return refreshResp.AccessToken, refreshResp.RefreshToken, expiresAt, nil
 }
@@ -163,23 +168,23 @@ func saveRefreshedTokens(m *kiroAuthManager, accessToken, refreshToken string, e
 // saveTokensToFile updates an existing JSON credentials file with the new
 // tokens while preserving all other fields.
 func saveTokensToFile(path, accessToken, refreshToken string, expiresAt time.Time, profileARN string) {
-	// Expand ~ in path.
-	if len(path) > 0 && path[0] == '~' {
-		home, err := os.UserHomeDir()
-		if err == nil {
-			path = filepath.Join(home, path[1:])
+	path = expandHomePath(path)
+
+	// Read existing data to preserve other fields. Abort if the file exists
+	// but cannot be parsed so a concurrent partial write cannot wipe metadata.
+	existing := make(map[string]any)
+	data, err := os.ReadFile(path)
+	if err == nil && len(bytes.TrimSpace(data)) > 0 {
+		if unmarshalErr := json.Unmarshal(data, &existing); unmarshalErr != nil {
+			log.Warn().Err(unmarshalErr).Str("path", path).Msg("Failed to parse existing credentials file; aborting save to avoid wiping fields")
+			return
 		}
 	}
 
-	// Read existing data to preserve other fields.
-	existing := make(map[string]any)
-	data, err := os.ReadFile(path)
-	if err == nil {
-		_ = json.Unmarshal(data, &existing) // best-effort; start fresh on error
-	}
-
 	existing["accessToken"] = accessToken
-	existing["refreshToken"] = refreshToken
+	if refreshToken != "" {
+		existing["refreshToken"] = refreshToken
+	}
 	existing["expiresAt"] = expiresAt.Format(time.RFC3339)
 	if profileARN != "" {
 		existing["profileArn"] = profileARN
@@ -191,10 +196,38 @@ func saveTokensToFile(path, accessToken, refreshToken string, expiresAt time.Tim
 		return
 	}
 
-	if err := os.WriteFile(path, out, 0600); err != nil {
-		log.Warn().Err(err).Str("path", path).Msg("Failed to save credentials to file")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".creds-*.tmp")
+	if err != nil {
+		log.Warn().Err(err).Str("path", path).Msg("Failed to create temp file for saving credentials")
 		return
 	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		log.Warn().Err(err).Str("path", path).Msg("Failed to set permissions on temp credentials file")
+		return
+	}
+	if _, err := tmp.Write(out); err != nil {
+		_ = tmp.Close()
+		log.Warn().Err(err).Str("path", path).Msg("Failed to write temp credentials file")
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		log.Warn().Err(err).Str("path", path).Msg("Failed to close temp credentials file")
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		log.Warn().Err(err).Str("path", path).Msg("Failed to atomically replace credentials file")
+		return
+	}
+	cleanup = false
 
 	log.Info().Str("path", path).Msg("Credentials saved to file")
 }

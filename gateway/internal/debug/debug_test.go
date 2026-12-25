@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -515,6 +516,31 @@ func (r *recordingLogger) LogModifiedChunk(_ []byte)    {}
 func (r *recordingLogger) LogAppMessage(_ string)       {}
 func (r *recordingLogger) FlushOnError(_ int, _ string) {}
 func (r *recordingLogger) DiscardBuffers()              { r.discardCalled = true }
+
+func TestDebugLogger_WritesOwnerOnlyPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions not enforced on Windows")
+	}
+	dir := filepath.Join(t.TempDir(), "dbg")
+	dl := NewDebugLogger("all", dir)
+	dl.PrepareNewRequest()
+	dl.LogRequestBody([]byte(`{"hello":"world"}`))
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Errorf("debug dir perm = %o, want 0700", perm)
+	}
+	fileInfo, err := os.Stat(filepath.Join(dir, "request_body.json"))
+	if err != nil {
+		t.Fatalf("stat request_body.json: %v", err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("request_body.json perm = %o, want 0600", perm)
+	}
+}
 
 // readAll reads all bytes from an io.Reader (avoids importing io in tests).
 func readAll(r interface{ Read([]byte) (int, error) }) ([]byte, error) {

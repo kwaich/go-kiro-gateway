@@ -272,3 +272,48 @@ func TestAuth_MalformedBearerToken(t *testing.T) {
 		t.Errorf("expected 401 for malformed Bearer token, got %d", rr.Code)
 	}
 }
+
+func TestAuth_EmptyProxyKeyFailsClosed(t *testing.T) {
+	handler := middleware.Auth("")(dummyHandler())
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 when proxyAPIKey is empty, got %d", rr.Code)
+	}
+}
+
+func TestAuth_CaseInsensitiveBearerAndTrimmedXAPIKey(t *testing.T) {
+	handler := middleware.Auth(testAPIKey)(dummyHandler())
+
+	for _, hdr := range []string{"bearer " + testAPIKey, "BEARER " + testAPIKey} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		req.Header.Set("Authorization", hdr)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Errorf("expected 200 for Authorization %q, got %d", hdr, rr.Code)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	req.Header.Set("x-api-key", "  "+testAPIKey+"  ")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200 for trimmed x-api-key, got %d", rr.Code)
+	}
+}
+
+func TestAuth_UnknownV1RouteProtectedByDefault(t *testing.T) {
+	handler := middleware.Auth(testAPIKey)(dummyHandler())
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/future-endpoint", nil)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 for unauthenticated /v1/future-endpoint, got %d", rr.Code)
+	}
+}

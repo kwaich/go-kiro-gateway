@@ -141,7 +141,9 @@ type ToolSpecification struct {
 // size used for context usage percentage calculations. DisplayName
 // is the human-readable name shown in /v1/models responses.
 type ModelInfo struct {
-	ModelID        string `json:"modelId"`
-	MaxInputTokens int    `json:"maxInputTokens"`
-	DisplayName    string `json:"displayName"`
+	ModelID             string   `json:"modelId"`
+	MaxInputTokens      int      `json:"maxInputTokens"`
+	MaxOutputTokens     int      `json:"maxOutputTokens,omitempty"`
+	SupportedInputTypes []string `json:"supportedInputTypes,omitempty"`
+	DisplayName         string   `json:"displayName"`
 }

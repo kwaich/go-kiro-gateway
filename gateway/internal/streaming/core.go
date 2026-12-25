@@ -27,6 +27,7 @@ import (
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/config"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/parser"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/thinking"
+	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/tokenizer"
 	"github.com/rs/zerolog/log"
 )
 
@@ -810,4 +811,28 @@ func isFirstTokenTimeout(err error) bool {
 	}
 	_, ok := err.(*FirstTokenTimeoutError)
 	return ok
+}
+
+// calculateOutputTokens counts output tokens across text content, thinking
+// content, and structured tool calls without concatenating text and thinking
+// across a token boundary. Bracket tool calls are excluded from
+// structuredToolCalls because their raw syntax is already inside content.
+func calculateOutputTokens(content, thinkingContent string, structuredToolCalls []ToolCallInfo) int {
+	total := tokenizer.CountTokens(content) + tokenizer.CountTokens(thinkingContent)
+	for _, tc := range structuredToolCalls {
+		total += 4 + tokenizer.CountTokens(tc.Name) + tokenizer.CountTokens(tc.Arguments)
+	}
+	return total
+}
+
+// resolvePromptTokens computes prompt tokens from Kiro's reported context
+// usage percentage when positive, falling back to fallbackInputTokens when
+// context usage is missing or would clamp to zero.
+func resolvePromptTokens(fallbackInputTokens, outputTokens int, contextUsagePct float64, maxInputTokens int) int {
+	if contextUsagePct > 0 && maxInputTokens > 0 {
+		if calc := tokenizer.CalculatePromptTokens(outputTokens, contextUsagePct/100, maxInputTokens); calc > 0 {
+			return calc
+		}
+	}
+	return fallbackInputTokens
 }

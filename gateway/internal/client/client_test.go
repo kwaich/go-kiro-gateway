@@ -220,9 +220,80 @@ func TestRequestWithRetry_403ExhaustedRetries(t *testing.T) {
 		t.Errorf("error should mention exhausted retries, got: %v", err)
 	}
 
-	// ForceRefresh should have been called for each 403.
-	if got := authMgr.refreshCount.Load(); got != 3 {
-		t.Errorf("ForceRefresh called %d times, want 3", got)
+	// ForceRefresh should run on attempts 0 and 1, skipping the final failed attempt.
+	if got := authMgr.refreshCount.Load(); got != 2 {
+		t.Errorf("ForceRefresh called %d times, want 2", got)
+	}
+}
+
+func TestRequestWithRetry_401TriggersRefreshAndRetry(t *testing.T) {
+	var requestCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requestCount.Add(1) == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	authMgr := testAuthManager()
+	client := NewKiroClient(authMgr, testConfig())
+
+	resp, err := client.RequestWithRetry(context.Background(), http.MethodPost, server.URL, nil, false)
+	if err != nil {
+		t.Fatalf("expected success after 401 retry, got: %v", err)
+	}
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want 200", resp.StatusCode)
+	}
+	if got := authMgr.refreshCount.Load(); got != 1 {
+		t.Errorf("ForceRefresh called %d times, want 1", got)
+	}
+}
+
+type conditionalMockAuthManager struct {
+	mockAuthManager
+	condRefreshCount atomic.Int32
+	lastFailedToken  string
+}
+
+func (m *conditionalMockAuthManager) ForceRefreshIfToken(_ context.Context, failedToken string) error {
+	m.condRefreshCount.Add(1)
+	m.lastFailedToken = failedToken
+	return nil
+}
+
+func TestRequestWithRetry_UsesForceRefreshIfToken(t *testing.T) {
+	var requestCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requestCount.Add(1) == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	authMgr := &conditionalMockAuthManager{
+		mockAuthManager: *testAuthManager(),
+	}
+	client := NewKiroClient(authMgr, testConfig())
+
+	resp, err := client.RequestWithRetry(context.Background(), http.MethodPost, server.URL, nil, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	resp.Body.Close()
+
+	if got := authMgr.condRefreshCount.Load(); got != 1 {
+		t.Errorf("ForceRefreshIfToken called %d times, want 1", got)
+	}
+	if authMgr.lastFailedToken != authMgr.token {
+		t.Errorf("lastFailedToken = %q, want %q", authMgr.lastFailedToken, authMgr.token)
 	}
 }
 

@@ -649,6 +649,33 @@ func TestBuildResponsesResponse_ReturnsCorrectType(t *testing.T) {
 	}
 }
 
+func TestStreamToResponses_ErrorPreservesInputTokensAndCountsToolCalls(t *testing.T) {
+	events := feedEvents(
+		KiroEvent{Type: EventTypeToolCall, ToolCall: &ToolCallInfo{
+			ID: "call_1", Name: "write_file", Arguments: `{"content":"` + strings.Repeat("xyz ", 60) + `"}`,
+		}},
+		KiroEvent{Type: EventTypeError, Error: fmt.Errorf("refused")},
+	)
+	rec := httptest.NewRecorder()
+	StreamToResponses(rec, events, ResponsesStreamOptions{
+		Model:       "claude-sonnet-4",
+		InputTokens: 456,
+	})
+	parsed := parseResponsesSSE(rec.Body.String())
+	last := parsed[len(parsed)-1]
+	if last.EventType != "response.completed" {
+		t.Fatalf("last event = %q, want response.completed", last.EventType)
+	}
+	respObj := last.Data["response"].(map[string]any)
+	usage := respObj["usage"].(map[string]any)
+	if it := int(usage["input_tokens"].(float64)); it != 456 {
+		t.Errorf("input_tokens = %d, want 456", it)
+	}
+	if ot := int(usage["output_tokens"].(float64)); ot <= 20 {
+		t.Errorf("output_tokens = %d, want > 20", ot)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Print helper for debugging test output
 // ---------------------------------------------------------------------------

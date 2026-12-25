@@ -160,6 +160,60 @@ func TestListModels_RequiresAuth(t *testing.T) {
 	}
 }
 
+func TestListModels_IncludesTokenLimitsAndCapabilities(t *testing.T) {
+	cfg := &config.Config{
+		Host:        "127.0.0.1",
+		ProxyAPIKey: "test-key",
+		DebugMode:   "off",
+	}
+	modelCache := cache.New(time.Hour)
+	modelCache.Update([]models.ModelInfo{
+		{
+			ModelID:             "claude-sonnet-5.5",
+			MaxInputTokens:      1000000,
+			MaxOutputTokens:     64000,
+			SupportedInputTypes: []string{"TEXT", "IMAGE"},
+			DisplayName:         "claude-sonnet-5.5",
+		},
+	})
+	modelResolver := resolver.New(modelCache, resolver.Config{})
+	srv := server.New(cfg, &mockAuthManager{}, modelCache, modelResolver, &mockStreamingClient{}, debug.NewDebugLogger("off", ""), truncation.NewState())
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer test-key")
+	rr := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	var body struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(body.Data) != 1 {
+		t.Fatalf("expected 1 model, got %d", len(body.Data))
+	}
+	m := body.Data[0]
+	if got := m["context_window"]; got != float64(1000000) {
+		t.Errorf("context_window = %v, want 1000000", got)
+	}
+	if got := m["max_output_tokens"]; got != float64(64000) {
+		t.Errorf("max_output_tokens = %v, want 64000", got)
+	}
+	caps, ok := m["capabilities"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected capabilities map, got %T", m["capabilities"])
+	}
+	inputs, ok := caps["input"].([]any)
+	if !ok || len(inputs) != 2 || inputs[0] != "text" || inputs[1] != "image" {
+		t.Errorf("capabilities.input = %v, want [text image]", caps["input"])
+	}
+}
+
 func TestListModels_InvalidAuth(t *testing.T) {
 	srv := newTestServerWithClient(t, &mockStreamingClient{})
 

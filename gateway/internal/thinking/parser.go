@@ -148,7 +148,7 @@ func (p *Parser) Finalize() ThinkingResult {
 
 	if p.thinkingBuffer != "" {
 		if p.state == InThinking {
-			result.ThinkingContent = p.thinkingBuffer
+			result.ThinkingContent = p.applyThinkingMode(p.thinkingBuffer)
 			result.IsThinking = true
 		} else {
 			result.RegularContent = p.thinkingBuffer

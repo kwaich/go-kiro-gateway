@@ -3,6 +3,7 @@ package converter
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/config"
 )
@@ -341,7 +342,7 @@ func TestStripAllToolContent_NoTools(t *testing.T) {
 	msgs := []UnifiedMessage{
 		{Role: "user", Content: "hello"},
 	}
-	result, had := stripAllToolContent(msgs)
+	result, had := stripAllToolContent(msgs, 150000)
 	if had {
 		t.Fatal("expected no tool content")
 	}
@@ -363,7 +364,7 @@ func TestStripAllToolContent_WithToolCalls(t *testing.T) {
 			},
 		},
 	}
-	result, had := stripAllToolContent(msgs)
+	result, had := stripAllToolContent(msgs, 150000)
 	if !had {
 		t.Fatal("expected tool content detected")
 	}
@@ -391,7 +392,7 @@ func TestStripAllToolContent_WithToolResults(t *testing.T) {
 			},
 		},
 	}
-	result, had := stripAllToolContent(msgs)
+	result, had := stripAllToolContent(msgs, 150000)
 	if !had {
 		t.Fatal("expected tool content detected")
 	}
@@ -412,7 +413,7 @@ func TestStripAllToolContent_PreservesImages(t *testing.T) {
 			Images:      []UnifiedImage{{MediaType: "image/png", Data: "abc"}},
 		},
 	}
-	result, _ := stripAllToolContent(msgs)
+	result, _ := stripAllToolContent(msgs, 150000)
 	if len(result[0].Images) != 1 {
 		t.Fatal("images should be preserved")
 	}
@@ -568,7 +569,7 @@ func TestEnsureAssistantBeforeToolResults_WithPreceding(t *testing.T) {
 		{Role: "assistant", Content: "ok", ToolCalls: []map[string]any{{"id": "1"}}},
 		{Role: "user", Content: "", ToolResults: []map[string]any{{"tool_use_id": "1", "content": "done"}}},
 	}
-	result, converted := ensureAssistantBeforeToolResults(msgs)
+	result, converted := ensureAssistantBeforeToolResults(msgs, 150000)
 	if converted {
 		t.Fatal("should not convert when preceding assistant exists")
 	}
@@ -584,7 +585,7 @@ func TestEnsureAssistantBeforeToolResults_Orphaned(t *testing.T) {
 	msgs := []UnifiedMessage{
 		{Role: "user", Content: "hi", ToolResults: []map[string]any{{"tool_use_id": "1", "content": "result"}}},
 	}
-	result, converted := ensureAssistantBeforeToolResults(msgs)
+	result, converted := ensureAssistantBeforeToolResults(msgs, 150000)
 	if !converted {
 		t.Fatal("expected conversion of orphaned tool results")
 	}
@@ -741,12 +742,46 @@ func TestToolResultsToText(t *testing.T) {
 	results := []map[string]any{
 		{"tool_use_id": "call_1", "content": "file1.txt\nfile2.txt"},
 	}
-	text := toolResultsToText(results)
+	text := toolResultsToText(results, 150000)
 	if !strings.Contains(text, "[Tool Result (call_1)]") {
 		t.Fatalf("expected result header, got: %s", text)
 	}
 	if !strings.Contains(text, "file1.txt") {
 		t.Fatal("expected content in text")
+	}
+}
+
+func TestOrphanedAndStrippedToolResults_Capped(t *testing.T) {
+	big := strings.Repeat("a", 500)
+	msgs := []UnifiedMessage{
+		{Role: "user", Content: "hi", ToolResults: []map[string]any{{"tool_use_id": "1", "content": big}}},
+	}
+
+	orphaned, converted := ensureAssistantBeforeToolResults(msgs, 100)
+	if !converted {
+		t.Fatal("expected conversion")
+	}
+	if strings.Contains(orphaned[0].Content, big) || !strings.Contains(orphaned[0].Content, "truncated at 100") {
+		t.Errorf("expected orphaned tool result capped at 100, got len=%d content=%q", len(orphaned[0].Content), orphaned[0].Content)
+	}
+
+	stripped, had := stripAllToolContent(msgs, 100)
+	if !had {
+		t.Fatal("expected stripped")
+	}
+	if strings.Contains(stripped[0].Content, big) || !strings.Contains(stripped[0].Content, "truncated at 100") {
+		t.Errorf("expected stripped tool result capped at 100, got len=%d content=%q", len(stripped[0].Content), stripped[0].Content)
+	}
+}
+
+func TestTruncateUTF8_DoesNotSplitRune(t *testing.T) {
+	s := strings.Repeat("你", 10) // 3 bytes per rune, 30 bytes total
+	got := truncateUTF8(s, 10)   // mid-rune boundary
+	if !utf8.ValidString(got) {
+		t.Errorf("truncateUTF8 produced invalid UTF-8: %q", got)
+	}
+	if len(got) != 9 {
+		t.Errorf("truncateUTF8 len = %d, want 9", len(got))
 	}
 }
 

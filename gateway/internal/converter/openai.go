@@ -74,7 +74,7 @@ func convertOpenAIMessages(messages []models.ChatMessage) (string, []UnifiedMess
 	var nonSystem []models.ChatMessage
 
 	for _, msg := range messages {
-		if msg.Role == "system" {
+		if msg.Role == "system" || msg.Role == "developer" {
 			systemParts = append(systemParts, extractTextFromAny(msg.Content))
 		} else {
 			nonSystem = append(nonSystem, msg)

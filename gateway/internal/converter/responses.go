@@ -46,8 +46,22 @@ type ConvertResponsesResult struct {
 // Unknown input item types are skipped with a warning, maintaining forward
 // compatibility as the Responses API evolves.
 func ConvertResponsesRequest(req models.ResponsesRequest, _ *config.Config) (*ConvertResponsesResult, error) {
-	systemPrompt := strings.TrimSpace(req.Instructions)
-	messages := convertResponsesInput(req.Input)
+	var systemParts []string
+	if sp := strings.TrimSpace(req.Instructions); sp != "" {
+		systemParts = append(systemParts, sp)
+	}
+	allMessages := convertResponsesInput(req.Input)
+	messages := make([]UnifiedMessage, 0, len(allMessages))
+	for _, msg := range allMessages {
+		if msg.Role == "system" || msg.Role == "developer" {
+			if c := strings.TrimSpace(msg.Content); c != "" {
+				systemParts = append(systemParts, c)
+			}
+			continue
+		}
+		messages = append(messages, msg)
+	}
+	systemPrompt := strings.TrimSpace(strings.Join(systemParts, "\n"))
 	tools := mergeResponsesTools(
 		convertResponsesTools(req.Tools),
 		convertResponsesAdditionalTools(req.Input),

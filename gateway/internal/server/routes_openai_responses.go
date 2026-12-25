@@ -158,6 +158,11 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		reserveTokens = *req.MaxOutputTokens
 	}
 
+	var effort string
+	if req.Reasoning != nil && converter.ValidEffort(req.Reasoning.Effort) {
+		effort = req.Reasoning.Effort
+	}
+
 	model := req.Model
 	stream := req.Stream
 	req = models.ResponsesRequest{}
@@ -173,6 +178,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		ConversationID: conversationID,
 		ProfileARN:     profileARN,
 		InjectThinking: true,
+		Effort:         effort,
 		Model:          model,
 		KiroURL:        kiroURL,
 		Stream:         stream,
@@ -278,6 +284,11 @@ func (s *Server) handleResponsesNonStreaming(
 	start time.Time,
 ) {
 	collected := streaming.CollectFullResponse(events)
+
+	if collected.Err != nil {
+		s.writeResponsesUpstreamError(w, collected.Err, start)
+		return
+	}
 
 	responsesResp := streaming.BuildResponsesResponse(collected, streaming.ResponsesNonStreamOptions{
 		Model:           model,

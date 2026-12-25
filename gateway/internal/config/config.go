@@ -179,8 +179,14 @@ func Load() (*Config, error) {
 	cfg.ModelCacheTTL = time.Duration(envInt("MODEL_CACHE_TTL", 3600)) * time.Second
 	cfg.DefaultMaxInputTokens = envInt("DEFAULT_MAX_INPUT_TOKENS", 200000)
 	cfg.MaxRetries = envInt("MAX_RETRIES", 3)
+	if cfg.MaxRetries < 1 {
+		cfg.MaxRetries = 1
+	}
 	cfg.BaseRetryDelay = time.Duration(envFloat("BASE_RETRY_DELAY", 1.0)*1000) * time.Millisecond
 	cfg.TokenRefreshThreshold = time.Duration(envInt("TOKEN_REFRESH_THRESHOLD", 600)) * time.Second
+	if cfg.TokenRefreshThreshold < 0 {
+		cfg.TokenRefreshThreshold = 0
+	}
 
 	// Input-token budgeting. Ratio is clamped to (0, 1]; an out-of-range or
 	// unparseable value falls back to the 0.85 default.

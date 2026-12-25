@@ -102,7 +102,7 @@ func NewDebugLogger(mode, debugDir string) DebugLogger {
 	case "errors", "all":
 		// Eagerly create the output directory so startup logs confirm the
 		// path is valid and writable.
-		if err := os.MkdirAll(debugDir, 0o755); err != nil {
+		if err := os.MkdirAll(debugDir, 0o700); err != nil {
 			log.Error().Err(err).Str("dir", debugDir).Msg("[DebugLogger] failed to create debug directory at startup")
 		} else {
 			log.Info().Str("dir", debugDir).Str("mode", mode).Msg("[DebugLogger] debug directory ready")
@@ -139,7 +139,7 @@ func (d *debugLogger) PrepareNewRequest() {
 		if err := os.RemoveAll(d.debugDir); err != nil {
 			log.Error().Err(err).Str("dir", d.debugDir).Msg("[DebugLogger] error removing directory")
 		}
-		if err := os.MkdirAll(d.debugDir, 0o755); err != nil {
+		if err := os.MkdirAll(d.debugDir, 0o700); err != nil {
 			log.Error().Err(err).Str("dir", d.debugDir).Msg("[DebugLogger] error creating directory")
 		}
 		log.Debug().Str("dir", d.debugDir).Msg("[DebugLogger] directory cleared for new request")
@@ -244,7 +244,7 @@ func (d *debugLogger) FlushOnError(statusCode int, errorMessage string) {
 
 	// Recreate directory.
 	_ = os.RemoveAll(d.debugDir)
-	if err := os.MkdirAll(d.debugDir, 0o755); err != nil {
+	if err := os.MkdirAll(d.debugDir, 0o700); err != nil {
 		log.Error().Err(err).Msg("[DebugLogger] error creating directory for flush")
 		return
 	}
@@ -306,29 +306,29 @@ func (d *debugLogger) clearAppLogsBuf() {
 // writeJSONFile writes body to a file, pretty-printing if it is valid JSON.
 func (d *debugLogger) writeJSONFile(name string, body []byte) {
 	path := filepath.Join(d.debugDir, name)
-	_ = os.MkdirAll(d.debugDir, 0o755)
+	_ = os.MkdirAll(d.debugDir, 0o700)
 
 	var pretty bytes.Buffer
 	if json.Indent(&pretty, body, "", "  ") == nil {
-		_ = os.WriteFile(path, pretty.Bytes(), 0o644)
+		_ = os.WriteFile(path, pretty.Bytes(), 0o600)
 	} else {
-		_ = os.WriteFile(path, body, 0o644)
+		_ = os.WriteFile(path, body, 0o600)
 	}
 }
 
 // writeRawFile writes raw bytes to a file.
 func (d *debugLogger) writeRawFile(name string, data []byte) {
 	path := filepath.Join(d.debugDir, name)
-	_ = os.MkdirAll(d.debugDir, 0o755)
-	_ = os.WriteFile(path, data, 0o644)
+	_ = os.MkdirAll(d.debugDir, 0o700)
+	_ = os.WriteFile(path, data, 0o600)
 }
 
 // appendFile appends data to a file, creating it if necessary.
 func (d *debugLogger) appendFile(name string, data []byte) {
 	path := filepath.Join(d.debugDir, name)
-	_ = os.MkdirAll(d.debugDir, 0o755)
+	_ = os.MkdirAll(d.debugDir, 0o700)
 
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
 	}
@@ -338,7 +338,7 @@ func (d *debugLogger) appendFile(name string, data []byte) {
 
 // writeErrorInfo writes error_info.json with status code and message.
 func (d *debugLogger) writeErrorInfo(statusCode int, errorMessage string) {
-	_ = os.MkdirAll(d.debugDir, 0o755)
+	_ = os.MkdirAll(d.debugDir, 0o700)
 
 	info := map[string]any{
 		"status_code":   statusCode,
@@ -349,7 +349,7 @@ func (d *debugLogger) writeErrorInfo(statusCode int, errorMessage string) {
 		return
 	}
 	path := filepath.Join(d.debugDir, "error_info.json")
-	_ = os.WriteFile(path, data, 0o644)
+	_ = os.WriteFile(path, data, 0o600)
 }
 
 // writeAppLogs writes the captured application logs to app_logs.txt.
@@ -358,9 +358,9 @@ func (d *debugLogger) writeAppLogs() {
 	if len(content) == 0 {
 		return
 	}
-	_ = os.MkdirAll(d.debugDir, 0o755)
+	_ = os.MkdirAll(d.debugDir, 0o700)
 	path := filepath.Join(d.debugDir, "app_logs.txt")
-	_ = os.WriteFile(path, []byte(content), 0o644)
+	_ = os.WriteFile(path, []byte(content), 0o600)
 }
 
 // copyBytes returns a copy of b so the caller can reuse the original slice.

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -328,5 +329,55 @@ func TestResponses_NoAuth_Returns401(t *testing.T) {
 
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", rr.Code)
+	}
+}
+
+func TestResponses_NonStreamingEventError_Returns502(t *testing.T) {
+	cfg := &config.Config{
+		Host:                     "127.0.0.1",
+		ProxyAPIKey:              "test-key",
+		DebugMode:                "off",
+		OpenAIAPIMode:            "responses",
+		FakeReasoningHandling:    "as_reasoning_content",
+		ToolDescriptionMaxLength: 10000,
+		InputTokenBudgetRatio:    0.85,
+		MinInputTokenBudget:      8000,
+		DefaultMaxInputTokens:    200000,
+	}
+	modelCache := cache.New(time.Hour)
+	modelCache.Update([]models.ModelInfo{{ModelID: "claude-sonnet-4", MaxInputTokens: 200000}})
+	srv := server.New(cfg, &mockAuthManager{}, modelCache, resolver.New(modelCache, resolver.Config{}), &errorEventBackend{err: errors.New("refused")}, debug.NewDebugLogger("off", ""), truncation.NewState())
+
+	body := `{"model":"claude-sonnet-4","stream":false,"input":"hi"}`
+	rr := doResponsesRequest(t, srv, body, "test-key")
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestResponses_ForwardsReasoningEffort(t *testing.T) {
+	client := &mockStreamingClient{statusCode: http.StatusOK}
+	cfg := &config.Config{
+		Host:                     "127.0.0.1",
+		ProxyAPIKey:              "test-key",
+		DebugMode:                "off",
+		OpenAIAPIMode:            "responses",
+		FakeReasoningHandling:    "as_reasoning_content",
+		ToolDescriptionMaxLength: 10000,
+		InputTokenBudgetRatio:    0.85,
+		MinInputTokenBudget:      8000,
+		DefaultMaxInputTokens:    200000,
+	}
+	modelCache := cache.New(time.Hour)
+	modelCache.Update([]models.ModelInfo{{ModelID: "claude-sonnet-4", MaxInputTokens: 200000}})
+	srv := server.New(cfg, &mockAuthManager{}, modelCache, resolver.New(modelCache, resolver.Config{}), client, debug.NewDebugLogger("off", ""), truncation.NewState())
+
+	body := `{"model":"claude-sonnet-4","input":"hi","reasoning":{"effort":"high"}}`
+	rr := doResponsesRequest(t, srv, body, "test-key")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if got := sentEffort(t, client); got != "high" {
+		t.Errorf("effort = %q, want %q", got, "high")
 	}
 }

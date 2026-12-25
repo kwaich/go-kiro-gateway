@@ -717,3 +717,58 @@ func TestBuildOpenAIResponse_ContextUsageOverridesInputTokens(t *testing.T) {
 		t.Errorf("prompt_tokens should be > 0, got %d", promptTokens)
 	}
 }
+
+func TestRoundTrip_ToolOnlyTurnCountsOutputTokensAndPreservesFallback(t *testing.T) {
+	args := `{"path":"/tmp/out.txt","content":"` + strings.Repeat("line of code ", 80) + `"}`
+	events := feedEvents(
+		KiroEvent{Type: EventTypeToolCall, ToolCall: &ToolCallInfo{
+			ID: "toolu_1", Name: "write_file", Arguments: args,
+		}},
+		KiroEvent{Type: EventTypeContent, ContextUsagePercentage: 0.01}, // 0.01% of 200000 = 20 < outputTokens -> would clamp to 0
+		KiroEvent{Type: EventTypeDone},
+	)
+	collected := CollectFullResponse(events)
+
+	openaiResp := BuildOpenAIResponse(collected, OpenAINonStreamOptions{
+		Model:          "claude-sonnet-4",
+		MaxInputTokens: 200000,
+		InputTokens:    555,
+	})
+	oUsage := openaiResp["usage"].(map[string]any)
+	if ct := oUsage["completion_tokens"].(int); ct <= 50 {
+		t.Errorf("OpenAI completion_tokens = %d, want > 50 for structured tool call", ct)
+	}
+	if pt := oUsage["prompt_tokens"].(int); pt != 555 {
+		t.Errorf("OpenAI prompt_tokens = %d, want fallback 555 instead of clamped 0", pt)
+	}
+
+	anthResp := BuildAnthropicResponse(collected, AnthropicNonStreamOptions{
+		Model:          "claude-sonnet-4",
+		MaxInputTokens: 200000,
+		InputTokens:    555,
+	})
+	aUsage := anthResp["usage"].(map[string]any)
+	if ot := aUsage["output_tokens"].(int); ot <= 50 {
+		t.Errorf("Anthropic output_tokens = %d, want > 50 for structured tool call", ot)
+	}
+	if it := aUsage["input_tokens"].(int); it != 555 {
+		t.Errorf("Anthropic input_tokens = %d, want fallback 555 instead of clamped 0", it)
+	}
+}
+
+func TestCollectFullResponse_DoesNotDoubleCountBracketToolCalls(t *testing.T) {
+	bracketText := `[Called tool search with args: {"query":"go testing"}]`
+	events := feedEvents(
+		KiroEvent{Type: EventTypeContent, Content: bracketText},
+		KiroEvent{Type: EventTypeDone},
+	)
+	collected := CollectFullResponse(events)
+	if len(collected.structuredToolCalls) != 0 {
+		t.Fatalf("expected 0 structuredToolCalls for bracket tool call, got %d", len(collected.structuredToolCalls))
+	}
+	got := calculateOutputTokens(collected.Content, collected.ThinkingContent, collected.structuredToolCalls)
+	want := calculateOutputTokens(bracketText, "", nil)
+	if got != want {
+		t.Errorf("calculateOutputTokens = %d, want %d (no double count)", got, want)
+	}
+}

@@ -62,6 +62,9 @@ func run() error {
 
 	log.Info().Str("version", version).Msg("Kiro Gateway starting")
 	log.Info().Str("openai_api_mode", cfg.OpenAIAPIMode).Msg("OpenAI API mode")
+	if cfg.ProxyAPIKey == "my-super-secret-password-123" {
+		log.Warn().Str("host", cfg.Host).Msg("Using default PROXY_API_KEY; set a strong PROXY_API_KEY before exposing the gateway")
+	}
 
 	// 3. Initialize auth manager (skipped in ACP mode).
 	var authMgr auth.AuthManager
@@ -75,7 +78,7 @@ func run() error {
 	}
 
 	// 4. Initialize model cache and load models from Kiro API.
-	modelCache := cache.New(cfg.ModelCacheTTL)
+	modelCache := cache.NewWithDefault(cfg.ModelCacheTTL, cfg.DefaultMaxInputTokens)
 	loadModelsAtStartup(cfg, authMgr, modelCache)
 
 	// Add hidden models to cache.
@@ -131,15 +134,7 @@ func run() error {
 // fallback model list from config, logging enough detail for operators
 // to diagnose the failure.
 func loadModelsAtStartup(cfg *config.Config, authMgr auth.AuthManager, modelCache cache.ModelCache) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	log.Info().Str("host", authMgr.QHost()).Msg("Fetching models from Kiro API")
-
-	modelList, err := fetchModelsFromKiro(ctx, cfg, authMgr)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to load models from Kiro API, using fallback list")
-
+	loadFallback := func() {
 		fallbackIDs := make([]string, 0, len(cfg.FallbackModels))
 		fallback := make([]models.ModelInfo, 0, len(cfg.FallbackModels))
 		for _, fm := range cfg.FallbackModels {
@@ -156,6 +151,23 @@ func loadModelsAtStartup(cfg *config.Config, authMgr auth.AuthManager, modelCach
 			Int("count", len(fallback)).
 			Strs("models", fallbackIDs).
 			Msg("Loaded fallback models")
+	}
+
+	if cfg.BackendMode == "acp" {
+		log.Info().Msg("ACP backend mode: skipping Kiro ListAvailableModels API call")
+		loadFallback()
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	log.Info().Str("host", authMgr.QHost()).Msg("Fetching models from Kiro API")
+
+	modelList, err := fetchModelsFromKiro(ctx, cfg, authMgr)
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to load models from Kiro API, using fallback list")
+		loadFallback()
 		return
 	}
 
@@ -175,40 +187,63 @@ func loadModelsAtStartup(cfg *config.Config, authMgr auth.AuthManager, modelCach
 // the parsed model list. This is a best-effort call at startup. Each step
 // is logged so operators can pinpoint failures from the console output.
 func fetchModelsFromKiro(ctx context.Context, cfg *config.Config, authMgr auth.AuthManager) ([]models.ModelInfo, error) {
-	token, err := authMgr.GetAccessToken(ctx)
-	if err != nil {
-		log.Error().Err(err).Msg("Failed to obtain access token for model fetch")
-		return nil, fmt.Errorf("get access token: %w", err)
-	}
-	log.Debug().Msg("Access token obtained for model fetch")
-
 	apiURL := fmt.Sprintf("%s/ListAvailableModels", authMgr.QHost())
 	log.Debug().Str("url", apiURL).Msg("Requesting model list from Kiro API")
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		log.Error().Err(err).Str("url", apiURL).Msg("Failed to create model list request")
-		return nil, fmt.Errorf("create request: %w", err)
+	httpClient := &http.Client{
+		Transport: client.BuildTransport(cfg),
+		Timeout:   15 * time.Second,
 	}
-	client.SetKiroHeaders(req, token, authMgr.Fingerprint(), authMgr.ProfileARN())
 
-	// The Kiro API requires profileArn and origin on every request.
-	// For GET requests these are sent as query parameters.
-	profileARN := authMgr.ProfileARN()
-	q := req.URL.Query()
-	q.Set("profileArn", profileARN)
-	q.Set("origin", "AI_EDITOR")
-	req.URL.RawQuery = q.Encode()
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		token, err := authMgr.GetAccessToken(ctx)
+		if err != nil {
+			log.Error().Err(err).Msg("Failed to obtain access token for model fetch")
+			return nil, fmt.Errorf("get access token: %w", err)
+		}
+		log.Debug().Msg("Access token obtained for model fetch")
 
-	log.Debug().
-		Str("url", req.URL.String()).
-		Str("profileArn", profileARN).
-		Msg("Sending ListAvailableModels request")
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+		if err != nil {
+			log.Error().Err(err).Str("url", apiURL).Msg("Failed to create model list request")
+			return nil, fmt.Errorf("create request: %w", err)
+		}
+		profileARN := authMgr.ProfileARN()
+		client.SetKiroHeaders(req, token, authMgr.Fingerprint(), profileARN)
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		log.Error().Err(err).Str("url", apiURL).Msg("HTTP request to Kiro API failed")
-		return nil, fmt.Errorf("HTTP request to %s: %w", apiURL, err)
+		// The Kiro API expects origin on every request, and profileArn for
+		// Kiro Desktop auth (omit when empty for AWS SSO OIDC).
+		q := req.URL.Query()
+		if profileARN != "" {
+			q.Set("profileArn", profileARN)
+		}
+		q.Set("origin", "AI_EDITOR")
+		req.URL.RawQuery = q.Encode()
+
+		log.Debug().
+			Str("url", req.URL.String()).
+			Str("profileArn", profileARN).
+			Int("attempt", attempt+1).
+			Msg("Sending ListAvailableModels request")
+
+		resp, err = httpClient.Do(req)
+		if err != nil {
+			log.Error().Err(err).Str("url", apiURL).Msg("HTTP request to Kiro API failed")
+			return nil, fmt.Errorf("HTTP request to %s: %w", apiURL, err)
+		}
+
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && attempt == 0 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			log.Warn().Int("status", resp.StatusCode).Msg("ListAvailableModels auth rejected, refreshing token and retrying")
+			if refreshErr := authMgr.ForceRefresh(ctx); refreshErr != nil {
+				log.Warn().Err(refreshErr).Msg("Token refresh failed during model fetch")
+				return nil, fmt.Errorf("refresh token after HTTP %d: %w", resp.StatusCode, refreshErr)
+			}
+			continue
+		}
+		break
 	}
 	defer resp.Body.Close()
 
@@ -224,10 +259,17 @@ func fetchModelsFromKiro(ctx context.Context, cfg *config.Config, authMgr auth.A
 	}
 
 	// Parse the response. The Kiro API returns a JSON object with a
-	// "models" array. Each entry has at least "modelId".
+	// "models" array. Limits live inside "tokenLimits" (with flat
+	// "maxInputTokens" supported for backward compatibility).
+	type kiroTokenLimits struct {
+		MaxInputTokens  int `json:"maxInputTokens"`
+		MaxOutputTokens int `json:"maxOutputTokens"`
+	}
 	type kiroModel struct {
-		ModelID        string `json:"modelId"`
-		MaxInputTokens int    `json:"maxInputTokens"`
+		ModelID             string           `json:"modelId"`
+		MaxInputTokens      int              `json:"maxInputTokens"`
+		TokenLimits         *kiroTokenLimits `json:"tokenLimits"`
+		SupportedInputTypes []string         `json:"supportedInputTypes"`
 	}
 	type listModelsResponse struct {
 		Models []kiroModel `json:"models"`
@@ -241,14 +283,28 @@ func fetchModelsFromKiro(ctx context.Context, cfg *config.Config, authMgr auth.A
 
 	result := make([]models.ModelInfo, 0, len(body.Models))
 	for _, m := range body.Models {
-		maxTokens := m.MaxInputTokens
-		if maxTokens <= 0 {
-			maxTokens = cfg.DefaultMaxInputTokens
+		maxInput := 0
+		maxOutput := 0
+		if m.TokenLimits != nil {
+			if m.TokenLimits.MaxInputTokens > 0 {
+				maxInput = m.TokenLimits.MaxInputTokens
+			}
+			if m.TokenLimits.MaxOutputTokens > 0 {
+				maxOutput = m.TokenLimits.MaxOutputTokens
+			}
+		}
+		if maxInput <= 0 && m.MaxInputTokens > 0 {
+			maxInput = m.MaxInputTokens
+		}
+		if maxInput <= 0 {
+			maxInput = cfg.DefaultMaxInputTokens
 		}
 		result = append(result, models.ModelInfo{
-			ModelID:        m.ModelID,
-			MaxInputTokens: maxTokens,
-			DisplayName:    m.ModelID,
+			ModelID:             m.ModelID,
+			MaxInputTokens:      maxInput,
+			MaxOutputTokens:     maxOutput,
+			SupportedInputTypes: m.SupportedInputTypes,
+			DisplayName:         m.ModelID,
 		})
 	}
 

@@ -18,8 +18,13 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/user"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -134,6 +139,9 @@ type kiroAuthManager struct {
 	clientSecret string
 	ssoRegion    string // may differ from API region
 
+	// Kiro Desktop refresh region (may come from creds file or SQLite)
+	desktopRegion string
+
 	// Derived hosts
 	apiHost string
 	qHost   string
@@ -165,11 +173,15 @@ const (
 // type, generates a machine fingerprint, and derives API hosts from the
 // configured region.
 func NewAuthManager(cfg *config.Config) (AuthManager, error) {
+	if !isValidRegion(cfg.Region) {
+		return nil, fmt.Errorf("auth: invalid region %q", cfg.Region)
+	}
 	m := &kiroAuthManager{
-		cfg:       cfg,
-		apiHost:   fmt.Sprintf(kiroAPIHostTemplate, cfg.Region),
-		qHost:     fmt.Sprintf(kiroQHostTemplate, cfg.Region),
-		ssoRegion: cfg.Region,
+		cfg:           cfg,
+		apiHost:       fmt.Sprintf(kiroAPIHostTemplate, cfg.Region),
+		qHost:         fmt.Sprintf(kiroQHostTemplate, cfg.Region),
+		ssoRegion:     cfg.Region,
+		desktopRegion: cfg.Region,
 	}
 
 	// 1. Generate machine fingerprint.
@@ -239,11 +251,28 @@ func (m *kiroAuthManager) ForceRefresh(ctx context.Context) error {
 	return m.doRefresh(ctx)
 }
 
+// ForceRefreshIfToken refreshes only if the cached access token still matches
+// failedToken (or is otherwise invalid). This deduplicates concurrent 401/403
+// responses so only one upstream refresh runs for the rejected token.
+func (m *kiroAuthManager) ForceRefreshIfToken(ctx context.Context, failedToken string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if failedToken != "" && m.accessToken != "" && m.accessToken != failedToken && m.isTokenValid() {
+		return nil
+	}
+	return m.doRefresh(ctx)
+}
+
 // AuthType returns the detected authentication type.
 func (m *kiroAuthManager) AuthType() AuthType { return m.authType }
 
 // ProfileARN returns the profile ARN (empty for SSO OIDC).
-func (m *kiroAuthManager) ProfileARN() string { return m.profileARN }
+func (m *kiroAuthManager) ProfileARN() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.profileARN
+}
 
 // Fingerprint returns the machine fingerprint.
 func (m *kiroAuthManager) Fingerprint() string { return m.fingerprint }
@@ -284,7 +313,35 @@ func (m *kiroAuthManager) doRefresh(ctx context.Context) error {
 
 	accessToken, newRefreshToken, expiresAt, err := m.tokenRefresher.refresh(ctx, m)
 	if err != nil {
-		return err
+		// On refresh failure, check whether kiro-cli or Kiro IDE rotated the
+		// token in SQLite or the credentials file before giving up.
+		if reloaded, reloadErr := m.reloadCredentialsSnapshot(); reloadErr == nil && reloaded != nil {
+			reloadedExpires := parseTime(reloaded.ExpiresAt)
+			if reloaded.AccessToken != "" && reloaded.AccessToken != m.accessToken &&
+				!reloadedExpires.IsZero() && time.Until(reloadedExpires) > m.cfg.TokenRefreshThreshold {
+				m.accessToken = reloaded.AccessToken
+				if reloaded.RefreshToken != "" {
+					m.refreshToken = reloaded.RefreshToken
+				}
+				m.expiresAt = reloadedExpires
+				if reloaded.ProfileARN != "" {
+					m.profileARN = reloaded.ProfileARN
+				}
+				log.Info().Msg("Adopted valid credentials reloaded from disk/SQLite after refresh failure")
+				return nil
+			}
+			if reloaded.RefreshToken != "" && reloaded.RefreshToken != m.refreshToken {
+				m.refreshToken = reloaded.RefreshToken
+				if reloaded.ProfileARN != "" {
+					m.profileARN = reloaded.ProfileARN
+				}
+				log.Info().Msg("Retrying token refresh with rotated refreshToken reloaded from disk/SQLite")
+				accessToken, newRefreshToken, expiresAt, err = m.tokenRefresher.refresh(ctx, m)
+			}
+		}
+		if err != nil {
+			return err
+		}
 	}
 
 	m.accessToken = accessToken
@@ -294,6 +351,28 @@ func (m *kiroAuthManager) doRefresh(ctx context.Context) error {
 	m.expiresAt = expiresAt
 
 	return nil
+}
+
+// reloadCredentialsSnapshot reads the current credential source (SQLite or JSON
+// file) without mutating m. Returns (nil, nil) if no reloadable source exists.
+func (m *kiroAuthManager) reloadCredentialsSnapshot() (*credsFileData, error) {
+	if m.sqliteDB != "" {
+		creds, _, err := loadCredentialsFromSQLite(m.sqliteDB)
+		return creds, err
+	}
+	if m.credsFile != "" {
+		path := expandHomePath(m.credsFile)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		var creds credsFileData
+		if err := json.Unmarshal(data, &creds); err != nil {
+			return nil, err
+		}
+		return &creds, nil
+	}
+	return nil, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +420,7 @@ func (m *kiroAuthManager) loadCredentials() error {
 // fields. Supports both Kiro Desktop and AWS SSO OIDC credential formats,
 // as well as Enterprise Kiro IDE (clientIdHash).
 func (m *kiroAuthManager) loadFromCredsFile(path string) error {
+	path = expandHomePath(path)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("reading creds file: %w", err)
@@ -349,6 +429,10 @@ func (m *kiroAuthManager) loadFromCredsFile(path string) error {
 	var creds credsFileData
 	if err := json.Unmarshal(data, &creds); err != nil {
 		return fmt.Errorf("parsing creds file: %w", err)
+	}
+
+	if creds.RefreshToken == "" && creds.AccessToken == "" {
+		return fmt.Errorf("creds file %s does not contain refreshToken or accessToken", path)
 	}
 
 	if creds.RefreshToken != "" {
@@ -360,11 +444,20 @@ func (m *kiroAuthManager) loadFromCredsFile(path string) error {
 	if creds.ProfileARN != "" {
 		m.profileARN = creds.ProfileARN
 	}
+	isSSO := creds.ClientID != "" || creds.ClientSecret != "" || creds.ClientIDHash != ""
 	if creds.Region != "" {
-		m.apiHost = fmt.Sprintf(kiroAPIHostTemplate, creds.Region)
-		m.qHost = fmt.Sprintf(kiroQHostTemplate, creds.Region)
+		if !isValidRegion(creds.Region) {
+			return fmt.Errorf("invalid region %q in creds file", creds.Region)
+		}
 		m.ssoRegion = creds.Region
-		log.Info().Str("region", creds.Region).Str("api_host", m.apiHost).Str("q_host", m.qHost).Str("profile_arn", m.profileARN).Msg("Region updated from credentials file")
+		if !isSSO {
+			m.desktopRegion = creds.Region
+			m.apiHost = fmt.Sprintf(kiroAPIHostTemplate, creds.Region)
+			m.qHost = fmt.Sprintf(kiroQHostTemplate, creds.Region)
+			log.Info().Str("region", creds.Region).Str("api_host", m.apiHost).Str("q_host", m.qHost).Str("profile_arn", m.profileARN).Msg("Region updated from credentials file")
+		} else {
+			log.Info().Str("sso_region", creds.Region).Str("api_region", m.cfg.Region).Msg("SSO region from credentials file (API region unchanged)")
+		}
 	}
 
 	// Enterprise Kiro IDE: load device registration from
@@ -399,13 +492,18 @@ func (m *kiroAuthManager) loadFromCredsFile(path string) error {
 // Enterprise Kiro IDE device registration file at
 // ~/.aws/sso/cache/{clientIdHash}.json.
 func (m *kiroAuthManager) loadEnterpriseDeviceRegistration(clientIDHash string) {
+	if !isSafeClientIDHash(clientIDHash) {
+		log.Warn().Str("client_id_hash", clientIDHash).Msg("Rejected invalid clientIdHash for enterprise device registration")
+		return
+	}
+
 	home, err := os.UserHomeDir()
 	if err != nil {
 		log.Warn().Err(err).Msg("Cannot determine home directory for enterprise device registration")
 		return
 	}
 
-	path := fmt.Sprintf("%s/.aws/sso/cache/%s.json", home, clientIDHash)
+	path := filepath.Join(home, ".aws", "sso", "cache", clientIDHash+".json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		log.Warn().Str("path", path).Msg("Enterprise device registration file not found")
@@ -436,6 +534,9 @@ func (m *kiroAuthManager) loadFromSQLite(dbPath string) error {
 	if err != nil {
 		return err
 	}
+	if creds.RefreshToken == "" && creds.AccessToken == "" {
+		return fmt.Errorf("sqlite token %s does not contain refreshToken or accessToken", tokenKey)
+	}
 
 	// Populate manager fields from the loaded credentials.
 	if creds.RefreshToken != "" {
@@ -457,8 +558,11 @@ func (m *kiroAuthManager) loadFromSQLite(dbPath string) error {
 	// Store the SSO region from SQLite separately — it may differ from the
 	// API region (e.g., SSO in ap-southeast-1 while API is us-east-1).
 	// We do NOT update apiHost/qHost because the Kiro API is only in us-east-1.
-	if creds.Region != "" {
+	if creds.Region != "" && isValidRegion(creds.Region) {
 		m.ssoRegion = creds.Region
+		if tokenKey == "kirocli:social:token" {
+			m.desktopRegion = creds.Region
+		}
 		log.Info().Str("sso_region", creds.Region).Str("api_region", m.cfg.Region).Msg("SSO region from SQLite (API region unchanged)")
 	}
 
@@ -531,6 +635,99 @@ func parseTime(s string) time.Time {
 	if t, err := time.Parse("2006-01-02T15:04:05", s); err == nil {
 		return t.UTC()
 	}
+	// Try ISO 8601 with fractional seconds and without timezone (assume UTC).
+	if t, err := time.Parse("2006-01-02T15:04:05.999999999", s); err == nil {
+		return t.UTC()
+	}
 	log.Warn().Str("value", s).Msg("Failed to parse expiresAt timestamp")
 	return time.Time{}
+}
+
+// ---------------------------------------------------------------------------
+// Boundary validation and HTTP client helpers
+// ---------------------------------------------------------------------------
+
+// isValidRegion reports whether region contains only lowercase ASCII letters,
+// digits, and hyphens so it cannot inject host/URL characters.
+func isValidRegion(region string) bool {
+	if region == "" {
+		return false
+	}
+	for i := 0; i < len(region); i++ {
+		c := region[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// isSafeClientIDHash rejects empty values and path-traversal segments.
+func isSafeClientIDHash(hash string) bool {
+	if hash == "" || strings.ContainsAny(hash, `/\`) || strings.Contains(hash, "..") {
+		return false
+	}
+	return filepath.Base(hash) == hash
+}
+
+// expandHomePath expands a leading "~" to the current user's home directory.
+func expandHomePath(path string) string {
+	if len(path) > 0 && path[0] == '~' {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, path[1:])
+		}
+	}
+	return path
+}
+
+// truncateErrBody returns up to 512 bytes of an upstream error body.
+func truncateErrBody(b []byte) string {
+	const maxLen = 512
+	if len(b) <= maxLen {
+		return string(b)
+	}
+	return string(b[:maxLen]) + "..."
+}
+
+// computeTokenExpiry calculates token expiry with a 60-second safety buffer
+// when expiresIn > 60. Values <= 0 default to 3600 seconds.
+func computeTokenExpiry(expiresIn int) time.Time {
+	if expiresIn <= 0 {
+		expiresIn = 3600 // default 1 hour
+	}
+	buffer := 60
+	if expiresIn <= buffer {
+		buffer = 0
+	}
+	return time.Now().UTC().Truncate(time.Second).Add(
+		time.Duration(expiresIn-buffer) * time.Second,
+	)
+}
+
+// authHTTPClient returns a 30s HTTP client that respects VPN_PROXY_URL while
+// excluding localhost destinations.
+func authHTTPClient(cfg *config.Config) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if cfg != nil && cfg.VPNProxyURL != "" {
+		raw := cfg.VPNProxyURL
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
+		}
+		if parsed, err := url.Parse(raw); err != nil {
+			log.Warn().Err(err).Msg("Invalid VPN_PROXY_URL for auth refresh, connecting directly")
+		} else {
+			transport.Proxy = func(req *http.Request) (*url.URL, error) {
+				host := req.URL.Hostname()
+				if host == "localhost" {
+					return nil, nil
+				}
+				if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+					return nil, nil
+				}
+				return parsed, nil
+			}
+			log.Debug().Str("proxy", parsed.Redacted()).Msg("Auth refresh proxy configured (localhost excluded)")
+		}
+	}
+	return &http.Client{Timeout: 30 * time.Second, Transport: transport}
 }

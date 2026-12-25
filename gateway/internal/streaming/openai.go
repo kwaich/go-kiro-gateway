@@ -23,7 +23,6 @@ import (
 
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/parser"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/thinking"
-	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/tokenizer"
 	"github.com/google/uuid"
 )
 
@@ -155,6 +154,9 @@ func StreamToOpenAI(w http.ResponseWriter, events <-chan KiroEvent, opts OpenAIS
 			if event.ThinkingContent == "" {
 				continue
 			}
+			if opts.ThinkingHandlingMode == thinking.Remove {
+				continue
+			}
 
 			fullThinkingContent.WriteString(event.ThinkingContent)
 
@@ -239,11 +241,11 @@ func StreamToOpenAI(w http.ResponseWriter, events <-chan KiroEvent, opts OpenAIS
 			// what happened, then terminate cleanly with finish_reason + [DONE].
 			errMsg := fmt.Sprintf("\n\n[Gateway error: %v]", event.Error)
 			writeOpenAIChunk(w, flusher, completionID, createdTime, opts.Model, map[string]any{"content": errMsg}, nil)
-			errCompletionTokens := tokenizer.CountTokens(fullContent.String() + fullThinkingContent.String())
+			errCompletionTokens := calculateOutputTokens(fullContent.String(), fullThinkingContent.String(), toolCallsFromStream)
 			writeOpenAIFinalChunk(w, flusher, completionID, createdTime, opts.Model, "stop", map[string]any{
-				"prompt_tokens":     0,
+				"prompt_tokens":     opts.InputTokens,
 				"completion_tokens": errCompletionTokens,
-				"total_tokens":      errCompletionTokens,
+				"total_tokens":      opts.InputTokens + errCompletionTokens,
 			})
 			fmt.Fprintf(w, "data: [DONE]\n\n")
 			flusher.Flush()
@@ -300,14 +302,9 @@ func StreamToOpenAI(w http.ResponseWriter, events <-chan KiroEvent, opts OpenAIS
 	}
 
 	// Calculate token usage.
-	completionTokens := tokenizer.CountTokens(fullContent.String() + fullThinkingContent.String())
-	promptTokens := opts.InputTokens
+	completionTokens := calculateOutputTokens(fullContent.String(), fullThinkingContent.String(), toolCallsFromStream)
+	promptTokens := resolvePromptTokens(opts.InputTokens, completionTokens, contextUsagePct, opts.MaxInputTokens)
 	totalTokens := promptTokens + completionTokens
-
-	if contextUsagePct > 0 && opts.MaxInputTokens > 0 {
-		promptTokens = tokenizer.CalculatePromptTokens(completionTokens, contextUsagePct/100, opts.MaxInputTokens)
-		totalTokens = promptTokens + completionTokens
-	}
 
 	usage := map[string]any{
 		"prompt_tokens":     promptTokens,

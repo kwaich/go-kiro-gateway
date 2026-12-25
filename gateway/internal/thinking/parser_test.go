@@ -702,3 +702,12 @@ func TestOnlyDetectsTagsAtStart(t *testing.T) {
 		t.Errorf("RegularContent should contain the tag as regular text, got %q", result.RegularContent)
 	}
 }
+
+func TestFinalize_RemoveModeDropsUnclosedThinking(t *testing.T) {
+	p := NewParser(Remove, nil, 20)
+	_ = p.ProcessChunk("<thinking>unclosed secret reasoning")
+	res := p.Finalize()
+	if res.ThinkingContent != "" {
+		t.Errorf("Finalize() ThinkingContent = %q, want empty in Remove mode", res.ThinkingContent)
+	}
+}

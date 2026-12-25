@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,12 +11,14 @@ import (
 	"testing"
 	"time"
 
+	backendpkg "github.com/chasedputnam/go-kiro-gateway/gateway/internal/backend"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/cache"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/config"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/debug"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/models"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/resolver"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/server"
+	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/streaming"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/truncation"
 )
 
@@ -501,5 +504,82 @@ func TestMessages_EffortSelection(t *testing.T) {
 				t.Errorf("effort = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+type errorEventBackend struct {
+	err     error
+	lastReq *backendpkg.Request
+}
+
+func (b *errorEventBackend) Complete(_ context.Context, req *backendpkg.Request) (<-chan streaming.KiroEvent, error) {
+	b.lastReq = req
+	ch := make(chan streaming.KiroEvent, 1)
+	ch <- streaming.KiroEvent{Type: streaming.EventTypeError, Error: b.err}
+	close(ch)
+	return ch, nil
+}
+
+func (b *errorEventBackend) Close() error { return nil }
+
+func TestMessages_NonStreamingEventError_Returns502(t *testing.T) {
+	cfg := &config.Config{
+		Host:                     "127.0.0.1",
+		ProxyAPIKey:              "test-key",
+		DebugMode:                "off",
+		FakeReasoningHandling:    "as_reasoning_content",
+		ToolDescriptionMaxLength: 10000,
+		InputTokenBudgetRatio:    0.85,
+		MinInputTokenBudget:      8000,
+		DefaultMaxInputTokens:    200000,
+	}
+	modelCache := cache.New(time.Hour)
+	modelCache.Update([]models.ModelInfo{{ModelID: "claude-sonnet-4", MaxInputTokens: 200000}})
+	srv := server.New(cfg, &mockAuthManager{}, modelCache, resolver.New(modelCache, resolver.Config{}), &errorEventBackend{err: errors.New("refused")}, debug.NewDebugLogger("off", ""), truncation.NewState())
+
+	body := `{"model":"claude-sonnet-4","max_tokens":1024,"stream":false,"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	req.Header.Set("x-api-key", "test-key")
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestMessages_ThinkingDisabledSuppressesFakeReasoningInjection(t *testing.T) {
+	client := &mockStreamingClient{statusCode: http.StatusOK}
+	cfg := &config.Config{
+		Host:                     "127.0.0.1",
+		ProxyAPIKey:              "test-key",
+		DebugMode:                "off",
+		FakeReasoningEnabled:     true,
+		FakeReasoningMaxTokens:   4000,
+		FakeReasoningHandling:    "as_reasoning_content",
+		ToolDescriptionMaxLength: 10000,
+		InputTokenBudgetRatio:    0.85,
+		MinInputTokenBudget:      8000,
+		DefaultMaxInputTokens:    200000,
+	}
+	srv := newTestServerWithClientAndCfg(t, client, cfg)
+
+	body := `{"model":"claude-sonnet-4","max_tokens":1024,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	req.Header.Set("x-api-key", "test-key")
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	payloadBytes, err := json.Marshal(client.lastReq.Payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	if strings.Contains(string(payloadBytes), "<thinking_mode>") {
+		t.Errorf("expected fake reasoning tags to be suppressed when thinking.type=disabled, got: %s", payloadBytes)
 	}
 }

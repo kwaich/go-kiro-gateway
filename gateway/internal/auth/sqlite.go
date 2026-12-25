@@ -23,11 +23,11 @@
 package auth
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 
 	// Pure-Go SQLite driver — no CGO required.
@@ -104,20 +104,14 @@ type sqliteRegistrationData struct {
 //   - tokenKey: the auth_kv key that was loaded from
 //   - err: any error encountered
 func loadCredentialsFromSQLite(dbPath string) (*credsFileData, string, error) {
-	// Expand ~ in path.
-	if len(dbPath) > 0 && dbPath[0] == '~' {
-		home, err := os.UserHomeDir()
-		if err == nil {
-			dbPath = filepath.Join(home, dbPath[1:])
-		}
-	}
+	dbPath = expandHomePath(dbPath)
 
 	// Check file exists before opening.
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, "", fmt.Errorf("sqlite db not found: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=5000")
 	if err != nil {
 		return nil, "", fmt.Errorf("opening sqlite db: %w", err)
 	}
@@ -147,31 +141,55 @@ func loadCredentialsFromSQLite(dbPath string) (*credsFileData, string, error) {
 		return nil, "", fmt.Errorf("parsing token JSON from SQLite: %w", err)
 	}
 
-	// Build credsFileData, preferring camelCase fields but falling back to
-	// snake_case if the camelCase field is empty.
-	creds := &credsFileData{
-		RefreshToken: coalesce(td.RefreshToken, td.RefreshTokenSnake),
-		AccessToken:  coalesce(td.AccessToken, td.AccessTokenSnake),
-		ProfileARN:   coalesce(td.ProfileARN, td.ProfileARNSnake),
-		ExpiresAt:    coalesce(td.ExpiresAt, td.ExpiresAtSnake),
-		Region:       td.Region,
+	// Build credsFileData, preferring camelCase unless snake_case carries a
+	// strictly newer expiresAt timestamp (external kiro-cli update).
+	preferSnake := false
+	if td.ExpiresAt != "" && td.ExpiresAtSnake != "" {
+		camelTime := parseTime(td.ExpiresAt)
+		snakeTime := parseTime(td.ExpiresAtSnake)
+		if !camelTime.IsZero() && !snakeTime.IsZero() && snakeTime.After(camelTime) {
+			preferSnake = true
+		}
 	}
 
-	// Load device registration (clientId/clientSecret) for AWS SSO OIDC.
-	for _, key := range sqliteRegistrationKeys {
-		var val string
-		err := db.QueryRow("SELECT value FROM auth_kv WHERE key = ?", key).Scan(&val)
-		if err == nil && val != "" {
-			var reg sqliteRegistrationData
-			if jsonErr := json.Unmarshal([]byte(val), &reg); jsonErr == nil {
-				creds.ClientID = coalesce(reg.ClientID, reg.ClientIDSnake)
-				creds.ClientSecret = coalesce(reg.ClientSecret, reg.ClientSecretSnake)
-				if reg.Region != "" && creds.Region == "" {
-					creds.Region = reg.Region
+	var creds *credsFileData
+	if preferSnake {
+		creds = &credsFileData{
+			RefreshToken: coalesce(td.RefreshTokenSnake, td.RefreshToken),
+			AccessToken:  coalesce(td.AccessTokenSnake, td.AccessToken),
+			ProfileARN:   coalesce(td.ProfileARNSnake, td.ProfileARN),
+			ExpiresAt:    coalesce(td.ExpiresAtSnake, td.ExpiresAt),
+			Region:       td.Region,
+		}
+	} else {
+		creds = &credsFileData{
+			RefreshToken: coalesce(td.RefreshToken, td.RefreshTokenSnake),
+			AccessToken:  coalesce(td.AccessToken, td.AccessTokenSnake),
+			ProfileARN:   coalesce(td.ProfileARN, td.ProfileARNSnake),
+			ExpiresAt:    coalesce(td.ExpiresAt, td.ExpiresAtSnake),
+			Region:       td.Region,
+		}
+	}
+
+	// Load device registration (clientId/clientSecret) for AWS SSO OIDC only.
+	// Skip for social login tokens so leftover SSO registration rows cannot
+	// misclassify a social account as AWS SSO.
+	if tokenKey != "kirocli:social:token" {
+		for _, key := range sqliteRegistrationKeys {
+			var val string
+			err := db.QueryRow("SELECT value FROM auth_kv WHERE key = ?", key).Scan(&val)
+			if err == nil && val != "" {
+				var reg sqliteRegistrationData
+				if jsonErr := json.Unmarshal([]byte(val), &reg); jsonErr == nil {
+					creds.ClientID = coalesce(reg.ClientID, reg.ClientIDSnake)
+					creds.ClientSecret = coalesce(reg.ClientSecret, reg.ClientSecretSnake)
+					if reg.Region != "" && creds.Region == "" {
+						creds.Region = reg.Region
+					}
+					log.Info().Str("key", key).Msg("Loaded device registration from SQLite")
 				}
-				log.Info().Str("key", key).Msg("Loaded device registration from SQLite")
+				break
 			}
-			break
 		}
 	}
 
@@ -193,13 +211,7 @@ func loadCredentialsFromSQLite(dbPath string) (*credsFileData, string, error) {
 //   - refreshToken: the new refresh token
 //   - expiresAt: the token expiration time
 func saveCredentialsToSQLite(dbPath, key string, accessToken, refreshToken string, expiresAt time.Time) error {
-	// Expand ~ in path.
-	if len(dbPath) > 0 && dbPath[0] == '~' {
-		home, err := os.UserHomeDir()
-		if err == nil {
-			dbPath = filepath.Join(home, dbPath[1:])
-		}
-	}
+	dbPath = expandHomePath(dbPath)
 
 	if _, err := os.Stat(dbPath); err != nil {
 		return fmt.Errorf("sqlite db not found for writing: %w", err)
@@ -211,52 +223,79 @@ func saveCredentialsToSQLite(dbPath, key string, accessToken, refreshToken strin
 	}
 	defer db.Close()
 
-	// Read existing value to preserve fields we don't update (scopes, region, etc.).
-	tokenData := make(map[string]any)
-	if key != "" {
-		var existingJSON string
-		err := db.QueryRow("SELECT value FROM auth_kv WHERE key = ?", key).Scan(&existingJSON)
-		if err == nil && existingJSON != "" {
-			_ = json.Unmarshal([]byte(existingJSON), &tokenData) // best-effort
-		}
-	}
-
-	// Update token fields. Write both camelCase and snake_case for
-	// compatibility with different kiro-cli versions.
-	tokenData["accessToken"] = accessToken
-	tokenData["access_token"] = accessToken
-	tokenData["refreshToken"] = refreshToken
-	tokenData["refresh_token"] = refreshToken
-	tokenData["expiresAt"] = expiresAt.Format(time.RFC3339)
-	tokenData["expires_at"] = expiresAt.Format(time.RFC3339)
-
-	updatedJSON, err := json.Marshal(tokenData)
+	tx, err := db.BeginTx(context.Background(), nil)
 	if err != nil {
-		return fmt.Errorf("marshaling token data for SQLite: %w", err)
+		return fmt.Errorf("beginning SQLite transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	mergeAndUpdate := func(targetKey string) (bool, error) {
+		var existingJSON string
+		if err := tx.QueryRow("SELECT value FROM auth_kv WHERE key = ?", targetKey).Scan(&existingJSON); err != nil {
+			if err == sql.ErrNoRows {
+				return false, nil
+			}
+			return false, fmt.Errorf("reading SQLite key %s: %w", targetKey, err)
+		}
+
+		tokenData := make(map[string]any)
+		if existingJSON != "" {
+			if err := json.Unmarshal([]byte(existingJSON), &tokenData); err != nil {
+				return false, fmt.Errorf("parsing existing SQLite key %s: %w", targetKey, err)
+			}
+		}
+
+		// Update token fields. Write both camelCase and snake_case for
+		// compatibility with different kiro-cli versions.
+		tokenData["accessToken"] = accessToken
+		tokenData["access_token"] = accessToken
+		if refreshToken != "" {
+			tokenData["refreshToken"] = refreshToken
+			tokenData["refresh_token"] = refreshToken
+		}
+		tokenData["expiresAt"] = expiresAt.Format(time.RFC3339)
+		tokenData["expires_at"] = expiresAt.Format(time.RFC3339)
+
+		updatedJSON, err := json.Marshal(tokenData)
+		if err != nil {
+			return false, fmt.Errorf("marshaling token data for SQLite: %w", err)
+		}
+
+		result, err := tx.Exec("UPDATE auth_kv SET value = ? WHERE key = ?", string(updatedJSON), targetKey)
+		if err != nil {
+			return false, fmt.Errorf("updating SQLite key %s: %w", targetKey, err)
+		}
+		rows, _ := result.RowsAffected()
+		return rows > 0, nil
 	}
 
 	// Try the specific key first.
 	if key != "" {
-		result, err := db.Exec("UPDATE auth_kv SET value = ? WHERE key = ?", string(updatedJSON), key)
+		updated, err := mergeAndUpdate(key)
 		if err != nil {
-			return fmt.Errorf("updating SQLite key %s: %w", key, err)
+			return err
 		}
-		rows, _ := result.RowsAffected()
-		if rows > 0 {
+		if updated {
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("committing SQLite transaction: %w", err)
+			}
 			log.Info().Str("key", key).Msg("Credentials saved to SQLite")
 			return nil
 		}
 		log.Warn().Str("key", key).Msg("No rows updated for SQLite key, trying fallback")
 	}
 
-	// Fallback: try all known token keys.
+	// Fallback: read and update each known token key independently so its own
+	// metadata (scopes, region, profileArn) is preserved.
 	for _, fallbackKey := range sqliteTokenKeys {
-		result, err := db.Exec("UPDATE auth_kv SET value = ? WHERE key = ?", string(updatedJSON), fallbackKey)
+		updated, err := mergeAndUpdate(fallbackKey)
 		if err != nil {
 			continue
 		}
-		rows, _ := result.RowsAffected()
-		if rows > 0 {
+		if updated {
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("committing SQLite transaction: %w", err)
+			}
 			log.Info().Str("key", fallbackKey).Msg("Credentials saved to SQLite (fallback)")
 			return nil
 		}

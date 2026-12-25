@@ -24,19 +24,31 @@ import (
 // ---------------------------------------------------------------------------
 
 type mockAuthManager struct {
-	accessToken string
-	authTyp     auth.AuthType
-	fingerprint string
-	apiHost     string
-	qHost       string
-	profileARN  string
+	accessToken   string
+	refreshedTok  string
+	refreshCalls  int
+	refreshErr    error
+	authTyp       auth.AuthType
+	fingerprint   string
+	apiHost       string
+	qHost         string
+	profileARN    string
 }
 
 func (m *mockAuthManager) GetAccessToken(_ context.Context) (string, error) {
 	return m.accessToken, nil
 }
 
-func (m *mockAuthManager) ForceRefresh(_ context.Context) error { return nil }
+func (m *mockAuthManager) ForceRefresh(_ context.Context) error {
+	m.refreshCalls++
+	if m.refreshErr != nil {
+		return m.refreshErr
+	}
+	if m.refreshedTok != "" {
+		m.accessToken = m.refreshedTok
+	}
+	return nil
+}
 func (m *mockAuthManager) AuthType() auth.AuthType              { return m.authTyp }
 func (m *mockAuthManager) ProfileARN() string                   { return m.profileARN }
 func (m *mockAuthManager) Fingerprint() string                  { return m.fingerprint }
@@ -348,6 +360,118 @@ func TestFetchModelsFromKiro_APIError(t *testing.T) {
 	_, err := fetchModelsFromKiro(context.Background(), cfg, authMgr)
 	if err == nil {
 		t.Fatal("expected error for 500 response")
+	}
+}
+
+func TestFetchModelsFromKiro_NestedTokenLimitsAndEmptyProfileARN(t *testing.T) {
+	var seenProfileParam bool
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenProfileParam = r.URL.Query().Has("profileArn")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"models": [
+				{
+					"modelId": "claude-sonnet-5.5",
+					"tokenLimits": {"maxInputTokens": 1000000, "maxOutputTokens": 64000},
+					"supportedInputTypes": ["TEXT", "IMAGE"]
+				},
+				{
+					"modelId": "legacy-model",
+					"maxInputTokens": 128000
+				}
+			]
+		}`))
+	}))
+	defer apiServer.Close()
+
+	cfg := testConfig()
+	authMgr := &mockAuthManager{
+		accessToken: "test-token",
+		qHost:       apiServer.URL,
+		profileARN:  "",
+	}
+
+	result, err := fetchModelsFromKiro(context.Background(), cfg, authMgr)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if seenProfileParam {
+		t.Error("expected empty profileArn query parameter to be omitted")
+	}
+	if len(result) != 2 {
+		t.Fatalf("expected 2 models, got %d", len(result))
+	}
+	if result[0].MaxInputTokens != 1000000 || result[0].MaxOutputTokens != 64000 {
+		t.Errorf("claude-sonnet-5.5 limits = (%d, %d), want (1000000, 64000)", result[0].MaxInputTokens, result[0].MaxOutputTokens)
+	}
+	if len(result[0].SupportedInputTypes) != 2 || result[0].SupportedInputTypes[1] != "IMAGE" {
+		t.Errorf("claude-sonnet-5.5 supportedInputTypes = %v, want [TEXT IMAGE]", result[0].SupportedInputTypes)
+	}
+	if result[1].MaxInputTokens != 128000 {
+		t.Errorf("legacy-model maxInputTokens = %d, want 128000", result[1].MaxInputTokens)
+	}
+}
+
+func TestFetchModelsFromKiro_RefreshAndRetryOn401And403(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			attempts := 0
+			apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts++
+				if r.Header.Get("Authorization") != "Bearer fresh-token" {
+					w.WriteHeader(status)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"models": [{"modelId": "m1", "tokenLimits": {"maxInputTokens": 500000}}]}`))
+			}))
+			defer apiServer.Close()
+
+			cfg := testConfig()
+			authMgr := &mockAuthManager{
+				accessToken:  "stale-token",
+				refreshedTok: "fresh-token",
+				qHost:        apiServer.URL,
+			}
+
+			result, err := fetchModelsFromKiro(context.Background(), cfg, authMgr)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if attempts != 2 {
+				t.Errorf("attempts = %d, want 2", attempts)
+			}
+			if authMgr.refreshCalls != 1 {
+				t.Errorf("refreshCalls = %d, want 1", authMgr.refreshCalls)
+			}
+			if len(result) != 1 || result[0].MaxInputTokens != 500000 {
+				t.Errorf("unexpected result: %+v", result)
+			}
+		})
+	}
+}
+
+func TestLoadModelsAtStartup_ACPModeSkipsAPIFetch(t *testing.T) {
+	called := false
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apiServer.Close()
+
+	cfg := testConfig()
+	cfg.BackendMode = "acp"
+	cfg.FallbackModels = []config.FallbackModel{{ModelID: "auto"}}
+	authMgr := &mockAuthManager{qHost: apiServer.URL}
+	modelCache := cache.New(time.Hour)
+
+	loadModelsAtStartup(cfg, authMgr, modelCache)
+
+	if called {
+		t.Error("expected ACP mode to skip ListAvailableModels API call")
+	}
+	if !modelCache.IsValidModel("auto") {
+		t.Error("expected fallback model 'auto' in cache")
 	}
 }
 

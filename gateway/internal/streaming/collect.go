@@ -13,7 +13,6 @@ import (
 
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/parser"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/thinking"
-	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/tokenizer"
 	"github.com/google/uuid"
 )
 
@@ -49,6 +48,10 @@ type CollectedResponse struct {
 	// Err records an upstream error event that ended the stream early, so
 	// callers can return an error instead of an empty success response.
 	Err error
+
+	// structuredToolCalls tracks tool calls emitted via EventTypeToolCall
+	// (excluding bracket tool calls whose text already lives in Content).
+	structuredToolCalls []ToolCallInfo
 }
 
 // CollectFullResponse consumes all events from the channel and returns a
@@ -91,6 +94,7 @@ func CollectFullResponse(events <-chan KiroEvent) *CollectedResponse {
 			// Populate any partial content accumulated so far, record the error, and stop.
 			resp.Content = contentBuf.String()
 			resp.ThinkingContent = thinkingBuf.String()
+			resp.structuredToolCalls = toolCallsFromStream
 			resp.Err = event.Error
 			return resp
 
@@ -101,6 +105,7 @@ func CollectFullResponse(events <-chan KiroEvent) *CollectedResponse {
 
 	resp.Content = contentBuf.String()
 	resp.ThinkingContent = thinkingBuf.String()
+	resp.structuredToolCalls = toolCallsFromStream
 
 	// Parse bracket-style tool calls from accumulated content.
 	bracketCalls := parser.ParseBracketToolCalls(resp.Content)
@@ -179,14 +184,9 @@ func BuildOpenAIResponse(resp *CollectedResponse, opts OpenAINonStreamOptions) m
 	}
 
 	// Calculate token usage.
-	completionTokens := tokenizer.CountTokens(resp.Content + resp.ThinkingContent)
-	promptTokens := opts.InputTokens
+	completionTokens := calculateOutputTokens(resp.Content, resp.ThinkingContent, resp.structuredToolCalls)
+	promptTokens := resolvePromptTokens(opts.InputTokens, completionTokens, resp.ContextUsagePercentage, opts.MaxInputTokens)
 	totalTokens := promptTokens + completionTokens
-
-	if resp.ContextUsagePercentage > 0 && opts.MaxInputTokens > 0 {
-		promptTokens = tokenizer.CalculatePromptTokens(completionTokens, resp.ContextUsagePercentage/100, opts.MaxInputTokens)
-		totalTokens = promptTokens + completionTokens
-	}
 
 	usage := map[string]any{
 		"prompt_tokens":     promptTokens,
@@ -280,12 +280,10 @@ func BuildAnthropicResponse(resp *CollectedResponse, opts AnthropicNonStreamOpti
 	}
 
 	// Calculate output tokens.
-	outputTokens := tokenizer.CountTokens(resp.Content + resp.ThinkingContent)
+	outputTokens := calculateOutputTokens(resp.Content, resp.ThinkingContent, resp.structuredToolCalls)
 
 	// Recalculate input tokens from context usage if available.
-	if resp.ContextUsagePercentage > 0 && opts.MaxInputTokens > 0 {
-		inputTokens = tokenizer.CalculatePromptTokens(outputTokens, resp.ContextUsagePercentage/100, opts.MaxInputTokens)
-	}
+	inputTokens = resolvePromptTokens(inputTokens, outputTokens, resp.ContextUsagePercentage, opts.MaxInputTokens)
 
 	// Determine stop reason.
 	stopReason := "end_turn"

@@ -628,7 +628,7 @@ func TestLoadFromSQLite_DeviceRegistration(t *testing.T) {
 	})
 
 	dbPath := createTempSQLiteDB(t, map[string]string{
-		"kirocli:social:token":             tokenData,
+		"kirocli:odic:token":               tokenData,
 		"kirocli:odic:device-registration": regData,
 	})
 
@@ -1704,5 +1704,248 @@ func TestIntegration_CredsFileToGetAccessToken(t *testing.T) {
 
 	if token != "file-at" {
 		t.Errorf("token = %q, want %q", token, "file-at")
+	}
+}
+
+type profileARNRefresher struct{}
+
+func (r *profileARNRefresher) refresh(_ context.Context, m *kiroAuthManager) (string, string, time.Time, error) {
+	m.profileARN = "arn:new"
+	return "new-at", "rt2", time.Now().Add(time.Hour), nil
+}
+
+func TestProfileARN_ConcurrentReadDuringRefresh(t *testing.T) {
+	m := &kiroAuthManager{
+		cfg:            newTestConfig(),
+		accessToken:    "old-at",
+		refreshToken:   "rt",
+		profileARN:     "arn:old",
+		expiresAt:      time.Now().Add(time.Hour),
+		tokenRefresher: &profileARNRefresher{},
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = m.ProfileARN()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = m.ForceRefresh(context.Background())
+		}()
+	}
+	wg.Wait()
+}
+
+func TestSaveTokens_EmptyRefreshTokenPreservesPersisted(t *testing.T) {
+	// JSON file
+	path := createTempCredsFile(t, map[string]any{
+		"refreshToken": "keep-rt",
+		"accessToken":  "old-at",
+		"region":       "us-east-1",
+	})
+	saveTokensToFile(path, "new-at", "", time.Now().Add(time.Hour).UTC().Truncate(time.Second), "arn:p")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read file: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got["refreshToken"] != "keep-rt" {
+		t.Errorf("file refreshToken = %v, want keep-rt", got["refreshToken"])
+	}
+	if info, err := os.Stat(path); err == nil && info.Mode().Perm() != 0600 {
+		t.Errorf("file perm = %o, want 0600", info.Mode().Perm())
+	}
+
+	// SQLite
+	dbPath := createTempSQLiteDB(t, map[string]string{
+		"kirocli:social:token": tokenJSON(t, map[string]any{
+			"refreshToken":  "keep-rt",
+			"refresh_token": "keep-rt",
+			"accessToken":   "old-at",
+		}),
+	})
+	if err := saveCredentialsToSQLite(dbPath, "kirocli:social:token", "new-at", "", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("saveCredentialsToSQLite: %v", err)
+	}
+	creds, _, err := loadCredentialsFromSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("loadCredentialsFromSQLite: %v", err)
+	}
+	if creds.RefreshToken != "keep-rt" {
+		t.Errorf("sqlite refreshToken = %q, want keep-rt", creds.RefreshToken)
+	}
+}
+
+func TestSaveTokensToFile_CorruptExistingAborts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "creds.json")
+	if err := os.WriteFile(path, []byte("{corrupt"), 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	saveTokensToFile(path, "new-at", "new-rt", time.Now().Add(time.Hour), "")
+	raw, _ := os.ReadFile(path)
+	if string(raw) != "{corrupt" {
+		t.Errorf("expected corrupt file left untouched, got %q", string(raw))
+	}
+}
+
+func TestSaveCredentialsToSQLite_FallbackPreservesOwnMetadata(t *testing.T) {
+	dbPath := createTempSQLiteDB(t, map[string]string{
+		"kirocli:social:token": tokenJSON(t, map[string]any{
+			"refreshToken": "orig-rt",
+			"accessToken":  "orig-at",
+			"profileArn":   "arn:keep",
+			"region":       "us-west-2",
+		}),
+	})
+	if err := saveCredentialsToSQLite(dbPath, "missing:key", "new-at", "", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("saveCredentialsToSQLite: %v", err)
+	}
+	creds, _, err := loadCredentialsFromSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("loadCredentialsFromSQLite: %v", err)
+	}
+	if creds.ProfileARN != "arn:keep" || creds.Region != "us-west-2" || creds.RefreshToken != "orig-rt" {
+		t.Errorf("fallback overwrote metadata: %+v", creds)
+	}
+}
+
+func TestForceRefreshIfToken_Deduplicates(t *testing.T) {
+	mock := &mockRefresher{
+		accessToken: "fresh-at",
+		expiresAt:   time.Now().Add(time.Hour),
+	}
+	m := &kiroAuthManager{
+		cfg:            newTestConfig(),
+		accessToken:    "stale-at",
+		expiresAt:      time.Now().Add(time.Hour),
+		tokenRefresher: mock,
+	}
+
+	if err := m.ForceRefreshIfToken(context.Background(), "stale-at"); err != nil {
+		t.Fatalf("first ForceRefreshIfToken: %v", err)
+	}
+	if err := m.ForceRefreshIfToken(context.Background(), "stale-at"); err != nil {
+		t.Fatalf("second ForceRefreshIfToken: %v", err)
+	}
+	if mock.callCount != 1 {
+		t.Errorf("refresh callCount = %d, want 1", mock.callCount)
+	}
+}
+
+func TestDoRefresh_ReloadsValidTokenFromSQLiteOnFailure(t *testing.T) {
+	future := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	dbPath := createTempSQLiteDB(t, map[string]string{
+		"kirocli:social:token": tokenJSON(t, map[string]any{
+			"refreshToken": "rotated-rt",
+			"accessToken":  "rotated-at",
+			"expiresAt":    future.Format(time.RFC3339),
+		}),
+	})
+	m := &kiroAuthManager{
+		cfg:          newTestConfig(),
+		sqliteDB:     dbPath,
+		accessToken:  "old-at",
+		refreshToken: "old-rt",
+		tokenRefresher: &mockRefresher{
+			err: fmt.Errorf("invalid_grant"),
+		},
+	}
+
+	tok, err := m.GetAccessToken(context.Background())
+	if err != nil {
+		t.Fatalf("GetAccessToken: %v", err)
+	}
+	if tok != "rotated-at" {
+		t.Errorf("tok = %q, want rotated-at", tok)
+	}
+}
+
+func TestLoadCredentialsFromSQLite_SocialIgnoresLeftoverRegistration(t *testing.T) {
+	dbPath := createTempSQLiteDB(t, map[string]string{
+		"kirocli:social:token": tokenJSON(t, map[string]any{
+			"refreshToken": "social-rt",
+			"accessToken":  "social-at",
+		}),
+		"kirocli:odic:device-registration": tokenJSON(t, map[string]any{
+			"clientId":     "stale-cid",
+			"clientSecret": "stale-secret",
+		}),
+	})
+	creds, key, err := loadCredentialsFromSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("loadCredentialsFromSQLite: %v", err)
+	}
+	if key != "kirocli:social:token" {
+		t.Fatalf("key = %q, want kirocli:social:token", key)
+	}
+	if creds.ClientID != "" || creds.ClientSecret != "" {
+		t.Errorf("expected social token to ignore SSO registration, got clientId=%q", creds.ClientID)
+	}
+}
+
+func TestLoadCredentialsFromSQLite_PrefersNewerSnakeCase(t *testing.T) {
+	older := time.Now().Add(10 * time.Minute).UTC().Truncate(time.Second)
+	newer := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	dbPath := createTempSQLiteDB(t, map[string]string{
+		"kirocli:social:token": tokenJSON(t, map[string]any{
+			"accessToken":   "old-camel-at",
+			"refreshToken":  "old-camel-rt",
+			"expiresAt":     older.Format(time.RFC3339),
+			"access_token":  "new-snake-at",
+			"refresh_token": "new-snake-rt",
+			"expires_at":    newer.Format(time.RFC3339),
+		}),
+	})
+	creds, _, err := loadCredentialsFromSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("loadCredentialsFromSQLite: %v", err)
+	}
+	if creds.AccessToken != "new-snake-at" || creds.RefreshToken != "new-snake-rt" {
+		t.Errorf("expected newer snake_case tokens, got %+v", creds)
+	}
+}
+
+func TestIsSafeClientIDHash_RejectsTraversal(t *testing.T) {
+	for _, bad := range []string{"", "../evil", "a/b", `a\b`, ".."} {
+		if isSafeClientIDHash(bad) {
+			t.Errorf("isSafeClientIDHash(%q) = true, want false", bad)
+		}
+	}
+	if !isSafeClientIDHash("abc123def456") {
+		t.Error("expected normal hash to be accepted")
+	}
+}
+
+func TestLoadFromCredsFile_EmptyJSONReturnsError(t *testing.T) {
+	path := createTempCredsFile(t, map[string]any{})
+	m := &kiroAuthManager{cfg: newTestConfig()}
+	if err := m.loadFromCredsFile(path); err == nil {
+		t.Error("expected error for empty creds JSON")
+	}
+}
+
+func TestParseTime_FractionalSecondsNoTZ(t *testing.T) {
+	got := parseTime("2026-12-25T12:34:56.123456")
+	if got.IsZero() {
+		t.Fatal("expected valid parsed time, got zero")
+	}
+	if got.Location() != time.UTC || got.Second() != 56 {
+		t.Errorf("unexpected parsed time: %v", got)
+	}
+}
+
+func TestComputeTokenExpiry_ShortExpiresInStaysInFuture(t *testing.T) {
+	expiresAt := computeTokenExpiry(30)
+	if !expiresAt.After(time.Now().UTC()) {
+		t.Errorf("expected future expiresAt for expiresIn=30, got %v", expiresAt)
+	}
+	if def := computeTokenExpiry(0); time.Until(def) < 50*time.Minute {
+		t.Errorf("expected default ~1h expiry for expiresIn=0, got %v", def)
 	}
 }

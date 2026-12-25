@@ -33,7 +33,6 @@ import (
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/models"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/parser"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/thinking"
-	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/tokenizer"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 )
@@ -419,6 +418,7 @@ func StreamToResponses(w http.ResponseWriter, events <-chan KiroEvent, opts Resp
 				})
 			}
 			// Emit response.completed so the client gets a clean termination.
+			errOutputTokens := calculateOutputTokens(fullContent.String(), fullThinkingContent.String(), toolCallsFromStream)
 			writeResponsesEvent(w, flusher, "response.completed", map[string]any{
 				"type": "response.completed",
 				"response": map[string]any{
@@ -429,9 +429,9 @@ func StreamToResponses(w http.ResponseWriter, events <-chan KiroEvent, opts Resp
 					"status":     "completed",
 					"output":     []any{},
 					"usage": map[string]any{
-						"input_tokens":  0,
-						"output_tokens": 0,
-						"total_tokens":  0,
+						"input_tokens":  opts.InputTokens,
+						"output_tokens": errOutputTokens,
+						"total_tokens":  opts.InputTokens + errOutputTokens,
 					},
 				},
 			})
@@ -529,11 +529,8 @@ func StreamToResponses(w http.ResponseWriter, events <-chan KiroEvent, opts Resp
 	}
 
 	// Calculate token usage.
-	outputTokens := tokenizer.CountTokens(fullContent.String() + fullThinkingContent.String())
-	inputTokens := opts.InputTokens
-	if contextUsagePct > 0 && opts.MaxInputTokens > 0 {
-		inputTokens = tokenizer.CalculatePromptTokens(outputTokens, contextUsagePct/100, opts.MaxInputTokens)
-	}
+	outputTokens := calculateOutputTokens(fullContent.String(), fullThinkingContent.String(), toolCallsFromStream)
+	inputTokens := resolvePromptTokens(opts.InputTokens, outputTokens, contextUsagePct, opts.MaxInputTokens)
 	totalTokens := inputTokens + outputTokens
 
 	// Build final output array for response.completed.
@@ -646,11 +643,8 @@ func BuildResponsesResponse(resp *CollectedResponse, opts ResponsesNonStreamOpti
 	}
 
 	// Calculate token usage.
-	outputTokens := tokenizer.CountTokens(resp.Content + resp.ThinkingContent)
-	inputTokens := opts.InputTokens
-	if resp.ContextUsagePercentage > 0 && opts.MaxInputTokens > 0 {
-		inputTokens = tokenizer.CalculatePromptTokens(outputTokens, resp.ContextUsagePercentage/100, opts.MaxInputTokens)
-	}
+	outputTokens := calculateOutputTokens(resp.Content, resp.ThinkingContent, resp.structuredToolCalls)
+	inputTokens := resolvePromptTokens(opts.InputTokens, outputTokens, resp.ContextUsagePercentage, opts.MaxInputTokens)
 	totalTokens := inputTokens + outputTokens
 
 	usage := &models.ResponsesUsage{

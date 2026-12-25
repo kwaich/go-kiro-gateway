@@ -52,21 +52,35 @@ type ModelCache interface {
 
 // modelInfoCache is the concrete implementation of ModelCache.
 type modelInfoCache struct {
-	mu         sync.RWMutex
-	models     map[string]models.ModelInfo
-	lastUpdate time.Time
-	ttl        time.Duration
+	mu                    sync.RWMutex
+	models                map[string]models.ModelInfo
+	aliases               map[string]string // internalID -> displayName for hidden models
+	lastUpdate            time.Time
+	ttl                   time.Duration
+	defaultMaxInputTokens int
 }
 
 // New creates a new ModelCache with the given TTL. If ttl is zero,
 // DefaultTTL (1 hour) is used.
 func New(ttl time.Duration) ModelCache {
+	return NewWithDefault(ttl, defaultMaxInputTokens)
+}
+
+// NewWithDefault creates a new ModelCache with the given TTL and fallback
+// maxInputTokens value for unknown or zero-limit models. If defaultMax <= 0,
+// defaultMaxInputTokens (200000) is used.
+func NewWithDefault(ttl time.Duration, defaultMax int) ModelCache {
 	if ttl == 0 {
 		ttl = DefaultTTL
 	}
+	if defaultMax <= 0 {
+		defaultMax = defaultMaxInputTokens
+	}
 	return &modelInfoCache{
-		models: make(map[string]models.ModelInfo),
-		ttl:    ttl,
+		models:                make(map[string]models.ModelInfo),
+		aliases:               make(map[string]string),
+		ttl:                   ttl,
+		defaultMaxInputTokens: defaultMax,
 	}
 }
 
@@ -93,7 +107,12 @@ func (c *modelInfoCache) Get(modelID string) *models.ModelInfo {
 
 	m, ok := c.models[modelID]
 	if !ok {
-		return nil
+		if displayName, aliased := c.aliases[modelID]; aliased {
+			m, ok = c.models[displayName]
+		}
+		if !ok {
+			return nil
+		}
 	}
 	// Return a copy so callers cannot mutate cache contents.
 	copy := m
@@ -110,15 +129,20 @@ func (c *modelInfoCache) IsValidModel(modelID string) bool {
 }
 
 // GetMaxInputTokens returns the maxInputTokens value for the given model.
-// If the model is not found or its MaxInputTokens is zero, the default
-// value (200000) is returned.
+// If the model is not found or its MaxInputTokens is zero, the configured
+// default value is returned.
 func (c *modelInfoCache) GetMaxInputTokens(modelID string) int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
 	m, ok := c.models[modelID]
+	if !ok {
+		if displayName, aliased := c.aliases[modelID]; aliased {
+			m, ok = c.models[displayName]
+		}
+	}
 	if !ok || m.MaxInputTokens <= 0 {
-		return defaultMaxInputTokens
+		return c.defaultMaxInputTokens
 	}
 	return m.MaxInputTokens
 }
@@ -136,19 +160,25 @@ func (c *modelInfoCache) GetAllModelIDs() []string {
 	return ids
 }
 
-// AddHiddenModel inserts a hidden model into the cache. If a model with
-// the same displayName already exists, it is not overwritten.
+// AddHiddenModel inserts a hidden model into the cache under displayName, and
+// records an alias from internalID to displayName (when non-empty and distinct)
+// so lookups by internalID succeed without leaking internalID into
+// GetAllModelIDs. Existing entries are not overwritten.
 func (c *modelInfoCache) AddHiddenModel(displayName, internalID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if _, exists := c.models[displayName]; exists {
-		return
+	if _, exists := c.models[displayName]; !exists {
+		c.models[displayName] = models.ModelInfo{
+			ModelID:        displayName,
+			MaxInputTokens: c.defaultMaxInputTokens,
+			DisplayName:    displayName,
+		}
 	}
-	c.models[displayName] = models.ModelInfo{
-		ModelID:        displayName,
-		MaxInputTokens: defaultMaxInputTokens,
-		DisplayName:    displayName,
+	if internalID != "" && internalID != displayName {
+		if _, exists := c.aliases[internalID]; !exists {
+			c.aliases[internalID] = displayName
+		}
 	}
 }
 

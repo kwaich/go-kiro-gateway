@@ -2,6 +2,7 @@ package streaming
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -591,5 +592,45 @@ func TestStreamToOpenAI_ContextUsageOverridesInputTokens(t *testing.T) {
 	}
 	if promptTokens <= 0 {
 		t.Errorf("prompt_tokens should be > 0, got %d", promptTokens)
+	}
+}
+
+func TestStreamToOpenAI_RemoveModeDropsThinking(t *testing.T) {
+	events := feedEvents(
+		KiroEvent{Type: EventTypeThinking, ThinkingContent: "secret thought"},
+		KiroEvent{Type: EventTypeContent, Content: "visible answer"},
+		KiroEvent{Type: EventTypeDone},
+	)
+	rec := httptest.NewRecorder()
+	StreamToOpenAI(rec, events, OpenAIStreamOptions{
+		Model:                "claude-sonnet-4",
+		ThinkingHandlingMode: thinking.Remove,
+		InputTokens:          42,
+	})
+	if strings.Contains(rec.Body.String(), "secret thought") {
+		t.Errorf("expected Remove mode to drop thinking content, got body: %s", rec.Body.String())
+	}
+}
+
+func TestStreamToOpenAI_ErrorPreservesInputTokensAndCountsToolCalls(t *testing.T) {
+	events := feedEvents(
+		KiroEvent{Type: EventTypeToolCall, ToolCall: &ToolCallInfo{
+			ID: "call_1", Name: "write_file", Arguments: `{"content":"` + strings.Repeat("abc ", 60) + `"}`,
+		}},
+		KiroEvent{Type: EventTypeError, Error: fmt.Errorf("upstream failed")},
+	)
+	rec := httptest.NewRecorder()
+	StreamToOpenAI(rec, events, OpenAIStreamOptions{
+		Model:       "claude-sonnet-4",
+		InputTokens: 321,
+	})
+	chunks, _ := parseSSEChunks(rec.Body.String())
+	last := chunks[len(chunks)-1]
+	usage := last["usage"].(map[string]any)
+	if pt := int(usage["prompt_tokens"].(float64)); pt != 321 {
+		t.Errorf("prompt_tokens = %d, want 321", pt)
+	}
+	if ct := int(usage["completion_tokens"].(float64)); ct <= 20 {
+		t.Errorf("completion_tokens = %d, want > 20", ct)
 	}
 }

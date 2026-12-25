@@ -324,6 +324,25 @@ func TestAddHiddenModel_AppearsInGetAllModelIDs(t *testing.T) {
 	}
 }
 
+func TestNewWithDefault_UsesConfiguredFallback(t *testing.T) {
+	c := NewWithDefault(time.Hour, 1000000)
+	if got := c.GetMaxInputTokens("unknown"); got != 1000000 {
+		t.Errorf("GetMaxInputTokens(unknown) = %d, want 1000000", got)
+	}
+	c.AddHiddenModel("hidden-model", "HIDDEN_INTERNAL_ID")
+	if c.Get("HIDDEN_INTERNAL_ID") == nil {
+		t.Error("expected Get(HIDDEN_INTERNAL_ID) to resolve via alias")
+	}
+	if got := c.GetMaxInputTokens("HIDDEN_INTERNAL_ID"); got != 1000000 {
+		t.Errorf("GetMaxInputTokens(HIDDEN_INTERNAL_ID) = %d, want 1000000", got)
+	}
+	for _, id := range c.GetAllModelIDs() {
+		if id == "HIDDEN_INTERNAL_ID" {
+			t.Errorf("GetAllModelIDs() should not expose HIDDEN_INTERNAL_ID, got %v", c.GetAllModelIDs())
+		}
+	}
+}
+
 // --- IsStale ----------------------------------------------------------------
 
 func TestIsStale_TrueForNewCache(t *testing.T) {
