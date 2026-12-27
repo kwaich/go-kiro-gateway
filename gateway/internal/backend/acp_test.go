@@ -197,11 +197,11 @@ func fakeKiroCLIMain() {
 				sendNotification(os.Stdout, params.SessionID, UsageUpdate{
 					SessionUpdate:          "usage_update",
 					Credits:                0.75,
-					ContextUsagePercentage: 0.42,
+					ContextUsagePercentage: 42.0,
 				})
 				metaParams, _ := json.Marshal(map[string]any{
 					"sessionId":              params.SessionID,
-					"contextUsagePercentage": 0.5,
+					"contextUsagePercentage": 50.0,
 					"meterings":              []map[string]any{{"usage": 1.25}},
 				})
 				metaMsg, _ := json.Marshal(map[string]any{

@@ -20,7 +20,7 @@ func (s *Server) completeWithOptionalWebSearch(
 	p sizeRecoveryParams,
 	hasServerWebSearch bool,
 ) (<-chan streaming.KiroEvent, int, error) {
-	if !hasServerWebSearch {
+	if !hasServerWebSearch || p.ToolChoice.Mode == "none" {
 		return s.completeWithSizeRecovery(ctx, p)
 	}
 	searcher, ok := s.backend.(webSearcher)
@@ -45,6 +45,14 @@ func (s *Server) completeWithOptionalWebSearch(
 		} else {
 			// Force a final answer without offering web search again.
 			roundParams.Tools = baseTools
+		}
+		if round == 0 {
+			if roundParams.ToolChoice.Mode == "tool" && strings.HasPrefix(strings.ToLower(roundParams.ToolChoice.Name), "web_search") {
+				roundParams.ToolChoice.Name = synthTool.Name
+			}
+		} else {
+			// Avoid re-forcing required/tool choice after search results are returned.
+			roundParams.ToolChoice = converter.ToolChoice{}
 		}
 
 		events, inputTokens, err := s.completeWithSizeRecovery(ctx, roundParams)
@@ -147,7 +155,7 @@ func (s *Server) completeWithOptionalWebSearch(
 }
 
 func replayCollectedResponse(collected *streaming.CollectedResponse, toolCalls []streaming.ToolCallInfo) <-chan streaming.KiroEvent {
-	ch := make(chan streaming.KiroEvent, 10+len(toolCalls))
+	ch := make(chan streaming.KiroEvent, 12+len(toolCalls))
 	go func() {
 		defer close(ch)
 		if collected.Err != nil {
@@ -157,10 +165,15 @@ func replayCollectedResponse(collected *streaming.CollectedResponse, toolCalls [
 		if collected.ThinkingContent != "" {
 			ch <- streaming.KiroEvent{Type: streaming.EventTypeThinking, ThinkingContent: collected.ThinkingContent}
 		}
-		if collected.Content != "" || collected.ContextUsagePercentage > 0 {
+		if collected.Content != "" {
+			ch <- streaming.KiroEvent{
+				Type:    streaming.EventTypeContent,
+				Content: collected.Content,
+			}
+		}
+		if collected.ContextUsagePercentage > 0 {
 			ch <- streaming.KiroEvent{
 				Type:                   streaming.EventTypeContent,
-				Content:                collected.Content,
 				ContextUsagePercentage: collected.ContextUsagePercentage,
 			}
 		}

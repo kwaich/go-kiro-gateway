@@ -224,11 +224,30 @@ func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streami
 			_ = b.sessionCancel(cancelCtx, sessionID)
 		}
 
-		type toolCallSeen struct {
-			name    string
-			hasArgs bool
+		type pendingToolCall struct {
+			id   string
+			name string
+			args string
 		}
-		seenTools := make(map[string]*toolCallSeen)
+		var toolOrder []string
+		pendingTools := make(map[string]*pendingToolCall)
+		upsertToolCall := func(id, name, args string, hasArgs bool) {
+			if existing, ok := pendingTools[id]; ok {
+				if name != "" {
+					existing.name = name
+				}
+				if hasArgs {
+					existing.args = args
+				}
+				return
+			}
+			pendingTools[id] = &pendingToolCall{
+				id:   id,
+				name: name,
+				args: args,
+			}
+			toolOrder = append(toolOrder, id)
+		}
 
 		emit := func(notif *SessionNotification) bool {
 			update, err := ParseUpdate(notif.Update)
@@ -277,60 +296,18 @@ func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streami
 				}
 				args, hasArgs := normalizeACPRawInput(u.RawInput)
 				if u.Status == "pending" || u.Status == "in_progress" || hasArgs {
-					state, exists := seenTools[u.ToolCallID]
-					if !exists {
-						seenTools[u.ToolCallID] = &toolCallSeen{name: name, hasArgs: hasArgs}
-						return sendEvent(streaming.KiroEvent{
-							Type: streaming.EventTypeToolCall,
-							ToolCall: &streaming.ToolCallInfo{
-								ID:        u.ToolCallID,
-								Name:      name,
-								Arguments: args,
-							},
-						})
-					}
-					if name != "" {
-						state.name = name
-					}
-					if hasArgs && !state.hasArgs {
-						state.hasArgs = true
-						return sendEvent(streaming.KiroEvent{
-							Type: streaming.EventTypeToolCall,
-							ToolCall: &streaming.ToolCallInfo{
-								ID:        u.ToolCallID,
-								Name:      state.name,
-								Arguments: args,
-							},
-						})
-					}
+					upsertToolCall(u.ToolCallID, name, args, hasArgs)
 				}
 			case *ToolCallUpdate:
 				args, hasArgs := normalizeACPRawInput(u.RawInput)
 				if !hasArgs {
 					return true
 				}
-				state, exists := seenTools[u.ToolCallID]
 				name := u.Name
 				if name == "" {
 					name = u.Title
 				}
-				if exists {
-					if name == "" {
-						name = state.name
-					}
-					state.name = name
-					state.hasArgs = true
-				} else {
-					seenTools[u.ToolCallID] = &toolCallSeen{name: name, hasArgs: true}
-				}
-				return sendEvent(streaming.KiroEvent{
-					Type: streaming.EventTypeToolCall,
-					ToolCall: &streaming.ToolCallInfo{
-						ID:        u.ToolCallID,
-						Name:      name,
-						Arguments: args,
-					},
-				})
+				upsertToolCall(u.ToolCallID, name, args, true)
 			}
 			return true
 		}
@@ -392,6 +369,22 @@ func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streami
 			})
 			b.notifs.Delete(sessionID)
 			return
+		}
+
+		// Flush one deduplicated EventTypeToolCall per toolCallId in turn order.
+		for _, id := range toolOrder {
+			tc := pendingTools[id]
+			if !sendEvent(streaming.KiroEvent{
+				Type: streaming.EventTypeToolCall,
+				ToolCall: &streaming.ToolCallInfo{
+					ID:        tc.id,
+					Name:      tc.name,
+					Arguments: tc.args,
+				},
+			}) {
+				cancelTurn()
+				return
+			}
 		}
 
 		// Clean turn — deregister this turn's notif channel BEFORE pooling the

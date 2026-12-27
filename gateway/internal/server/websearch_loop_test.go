@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -166,4 +167,185 @@ func TestServerWebSearchLoop_BoundsRounds(t *testing.T) {
 	if len(b.queries) != 3 {
 		t.Errorf("expected 3 web searches, got %d", len(b.queries))
 	}
+}
+
+func TestServerWebSearchLoop_StreamingPreservesContentWithContextUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		path    string
+		authHdr string
+		body    string
+	}{
+		{
+			name:    "anthropic stream",
+			path:    "/v1/messages",
+			authHdr: "x-api-key",
+			body: `{
+				"model": "claude-sonnet-5.5",
+				"max_tokens": 1024,
+				"stream": true,
+				"tools": [{"type": "web_search_20250305", "name": "web_search"}],
+				"messages": [{"role": "user", "content": "stream test"}]
+			}`,
+		},
+		{
+			name:    "responses stream",
+			path:    "/v1/responses",
+			authHdr: "Authorization",
+			body: `{
+				"model": "claude-sonnet-5.5",
+				"stream": true,
+				"tools": [{"type": "web_search_preview"}],
+				"input": "stream test"
+			}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &scriptedWebSearchBackend{
+				script: func(_ int, _ *backendpkg.Request) []streaming.KiroEvent {
+					return []streaming.KiroEvent{
+						{Type: streaming.EventTypeContent, Content: "Streamed answer"},
+						{Type: streaming.EventTypeContent, ContextUsagePercentage: 25.0},
+						{Type: streaming.EventTypeDone},
+					}
+				},
+			}
+			modelCache := cache.New(time.Hour)
+			srv := server.New(&config.Config{
+				ProxyAPIKey:           "test-key",
+				DefaultMaxInputTokens: 200000,
+				InputTokenBudgetRatio: 0.85,
+				OpenAIAPIMode:         "responses",
+			}, &mockAuthManager{}, modelCache, resolver.New(modelCache, resolver.Config{}), b, debug.NewDebugLogger("off", ""), truncation.NewState())
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			if tc.authHdr == "Authorization" {
+				req.Header.Set("Authorization", "Bearer test-key")
+			} else {
+				req.Header.Set(tc.authHdr, "test-key")
+			}
+			rr := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+			}
+			if !strings.Contains(rr.Body.String(), "Streamed answer") {
+				t.Errorf("SSE body dropped assistant text:\n%s", rr.Body.String())
+			}
+		})
+	}
+}
+
+func TestServerWebSearchLoop_ToolChoiceHandling(t *testing.T) {
+	newServer := func(b *scriptedWebSearchBackend) *server.Server {
+		modelCache := cache.New(time.Hour)
+		return server.New(&config.Config{
+			ProxyAPIKey:           "test-key",
+			DefaultMaxInputTokens: 200000,
+			InputTokenBudgetRatio: 0.85,
+		}, &mockAuthManager{}, modelCache, resolver.New(modelCache, resolver.Config{}), b, debug.NewDebugLogger("off", ""), truncation.NewState())
+	}
+
+	t.Run("none bypasses loop", func(t *testing.T) {
+		var payloadText string
+		b := &scriptedWebSearchBackend{
+			script: func(_ int, req *backendpkg.Request) []streaming.KiroEvent {
+				raw, _ := json.Marshal(req.Payload)
+				payloadText = string(raw)
+				return []streaming.KiroEvent{
+					{Type: streaming.EventTypeContent, Content: "no search"},
+					{Type: streaming.EventTypeDone},
+				}
+			},
+		}
+		body := `{"model":"claude-sonnet-5.5","max_tokens":1024,"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"none"},"messages":[{"role":"user","content":"hi"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req.Header.Set("x-api-key", "test-key")
+		rr := httptest.NewRecorder()
+		newServer(b).Router().ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+		}
+		if strings.Contains(payloadText, "kiro_web_search") {
+			t.Errorf("expected kiro_web_search not injected when tool_choice=none, got payload: %s", payloadText)
+		}
+	})
+
+	t.Run("any clears after round 0", func(t *testing.T) {
+		var payloads []string
+		b := &scriptedWebSearchBackend{
+			results: []backendpkg.SearchResult{{Title: "R", URL: "https://example.com", Snippet: "s"}},
+			script: func(call int, req *backendpkg.Request) []streaming.KiroEvent {
+				raw, _ := json.Marshal(req.Payload)
+				payloads = append(payloads, string(raw))
+				if call == 1 {
+					return []streaming.KiroEvent{
+						{Type: streaming.EventTypeToolCall, ToolCall: &streaming.ToolCallInfo{
+							ID: "ws_1", Name: "kiro_web_search", Arguments: `{"query":"q"}`,
+						}},
+						{Type: streaming.EventTypeDone},
+					}
+				}
+				return []streaming.KiroEvent{
+					{Type: streaming.EventTypeContent, Content: "done"},
+					{Type: streaming.EventTypeDone},
+				}
+			},
+		}
+		body := `{"model":"claude-sonnet-5.5","max_tokens":1024,"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"search"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req.Header.Set("x-api-key", "test-key")
+		rr := httptest.NewRecorder()
+		newServer(b).Router().ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK || len(payloads) != 2 {
+			t.Fatalf("status = %d, rounds = %d, body = %s", rr.Code, len(payloads), rr.Body.String())
+		}
+		if !strings.Contains(payloads[0], "[Tool Choice]") {
+			t.Errorf("round 0 missing [Tool Choice]: %s", payloads[0])
+		}
+		if strings.Contains(payloads[1], "[Tool Choice]") {
+			t.Errorf("round 1 should clear [Tool Choice]: %s", payloads[1])
+		}
+	})
+
+	t.Run("explicit web_search remaps on round 0 and clears on round 1", func(t *testing.T) {
+		var payloads []string
+		b := &scriptedWebSearchBackend{
+			results: []backendpkg.SearchResult{{Title: "R", URL: "https://example.com", Snippet: "s"}},
+			script: func(call int, req *backendpkg.Request) []streaming.KiroEvent {
+				raw, _ := json.Marshal(req.Payload)
+				payloads = append(payloads, string(raw))
+				if call == 1 {
+					return []streaming.KiroEvent{
+						{Type: streaming.EventTypeToolCall, ToolCall: &streaming.ToolCallInfo{
+							ID: "ws_1", Name: "kiro_web_search", Arguments: `{"query":"q"}`,
+						}},
+						{Type: streaming.EventTypeDone},
+					}
+				}
+				return []streaming.KiroEvent{
+					{Type: streaming.EventTypeContent, Content: "done"},
+					{Type: streaming.EventTypeDone},
+				}
+			},
+		}
+		body := `{"model":"claude-sonnet-5.5","max_tokens":1024,"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"search"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req.Header.Set("x-api-key", "test-key")
+		rr := httptest.NewRecorder()
+		newServer(b).Router().ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK || len(payloads) != 2 {
+			t.Fatalf("status = %d, rounds = %d, body = %s", rr.Code, len(payloads), rr.Body.String())
+		}
+		if !strings.Contains(payloads[0], `kiro_web_search`) || !strings.Contains(payloads[0], `[Tool Choice]`) {
+			t.Errorf("round 0 should remap tool_choice to kiro_web_search: %s", payloads[0])
+		}
+		if strings.Contains(payloads[1], "[Tool Choice]") {
+			t.Errorf("round 1 should clear [Tool Choice]: %s", payloads[1])
+		}
+	})
 }

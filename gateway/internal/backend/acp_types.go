@@ -69,7 +69,7 @@ func (u *UsageUpdate) resolvedContextPct() float64 {
 		return u.ContextUsagePercentage
 	}
 	if u.Size > 0 && u.Used > 0 {
-		return u.Used / u.Size
+		return (u.Used / u.Size) * 100
 	}
 	return 0
 }

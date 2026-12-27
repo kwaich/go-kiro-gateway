@@ -82,8 +82,8 @@ func TestACPBackend_ThoughtUsageAndKiroMetadata(t *testing.T) {
 	if len(credits) != 2 || credits[0] != 0.75 || credits[1] != 1.25 {
 		t.Errorf("credits = %v, want [0.75 1.25]", credits)
 	}
-	if len(pcts) != 2 || pcts[0] != 0.42 || pcts[1] != 0.5 {
-		t.Errorf("context percentages = %v, want [0.42 0.5]", pcts)
+	if len(pcts) != 2 || pcts[0] != 42.0 || pcts[1] != 50.0 {
+		t.Errorf("context percentages = %v, want [42 50]", pcts)
 	}
 }
 
@@ -111,11 +111,11 @@ func TestACPBackend_ToolCallRawInputFromUpdate(t *testing.T) {
 			calls = append(calls, evt.ToolCall)
 		}
 	}
-	if len(calls) != 2 {
-		t.Fatalf("expected 2 tool call events (initial + rawInput update), got %d: %+v", len(calls), calls)
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 deduplicated tool call event, got %d: %+v", len(calls), calls)
 	}
-	if calls[1].Name != "read_file" || calls[1].Arguments != `{"path":"/tmp/a.txt"}` {
-		t.Errorf("updated tool call = %+v, want read_file with rawInput", calls[1])
+	if calls[0].ID != "call_raw" || calls[0].Name != "read_file" || calls[0].Arguments != `{"path":"/tmp/a.txt"}` {
+		t.Errorf("tool call = %+v, want call_raw/read_file with rawInput", calls[0])
 	}
 }
 

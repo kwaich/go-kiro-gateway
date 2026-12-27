@@ -72,7 +72,7 @@ func TestParseUpdate_AgentThoughtAndUsage(t *testing.T) {
 		t.Fatalf("ParseUpdate error: %v", err)
 	}
 	usage, ok := v.(*UsageUpdate)
-	if !ok || usage.resolvedCredits() != 0.5 || usage.resolvedContextPct() != 0.5 {
+	if !ok || usage.resolvedCredits() != 0.5 || usage.resolvedContextPct() != 50.0 {
 		t.Fatalf("unexpected *UsageUpdate: %#v", v)
 	}
 }
