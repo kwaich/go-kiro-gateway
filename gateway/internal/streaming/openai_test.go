@@ -634,3 +634,22 @@ func TestStreamToOpenAI_ErrorPreservesInputTokensAndCountsToolCalls(t *testing.T
 		t.Errorf("completion_tokens = %d, want > 20", ct)
 	}
 }
+
+func TestStreamToOpenAI_DuplicateToolCallStartEmitsOneToolCall(t *testing.T) {
+	events := feedEvents(
+		KiroEvent{Type: EventTypeToolCallStart, ToolCall: &ToolCallInfo{ID: "toolu_dup", Name: "read"}},
+		KiroEvent{Type: EventTypeToolCallDelta, ToolCall: &ToolCallInfo{ID: "toolu_dup", Name: "read", Arguments: `{"path":"a"}`}},
+		KiroEvent{Type: EventTypeToolCallStop, ToolCall: &ToolCallInfo{ID: "toolu_dup", Name: "read"}},
+		KiroEvent{Type: EventTypeToolCallStart, ToolCall: &ToolCallInfo{ID: "toolu_dup", Name: "read"}},
+		KiroEvent{Type: EventTypeToolCallDelta, ToolCall: &ToolCallInfo{ID: "toolu_dup", Name: "read", Arguments: `{"path":"a"}`}},
+		KiroEvent{Type: EventTypeToolCallStop, ToolCall: &ToolCallInfo{ID: "toolu_dup", Name: "read"}},
+		KiroEvent{Type: EventTypeDone},
+	)
+
+	rec := httptest.NewRecorder()
+	StreamToOpenAI(rec, events, defaultOpenAIOpts())
+
+	if n := strings.Count(rec.Body.String(), `"id":"toolu_dup"`); n != 1 {
+		t.Fatalf("expected tool call id toolu_dup to be opened once, got %d", n)
+	}
+}
