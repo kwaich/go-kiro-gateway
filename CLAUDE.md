@@ -47,7 +47,7 @@ The gateway uses a shared core with thin API format adapters. Read `docs/ARCHITE
 - Use `zerolog` from `github.com/rs/zerolog/log` for production logs. Do not use `fmt.Println` or the standard `log` package.
 - Terminate streaming error paths cleanly so clients do not see abrupt disconnects. Emit `[DONE]` for OpenAI streams and `message_stop` for Anthropic streams.
 - Run `gofmt`, `go vet ./...`, `go test -race ./...`, and `go mod tidy` in `gateway/` before finishing Go changes. CI fails if `go mod tidy` changes `go.mod` or `go.sum`.
-- Keep root and `gateway/` copies of `Dockerfile`, `docker-compose.yml`, and `.env.example` in sync. The root `Dockerfile` uses the repository root as its build context, while `gateway/Dockerfile` uses `gateway/`.
+- Keep root and `gateway/` copies of `docker-compose.yml` and `.env.example` in sync. The root `Dockerfile` is the single canonical Dockerfile (used with repo-root build context by both Compose files and `gateway/Makefile`).
 - Do not edit `.claude/agents/*.md` directly. Edit `.agents/personas/*.md` and run `./.agents/sync-agents.sh`. `AGENTS.md` is a symlink to `CLAUDE.md`.
 - Use Conventional Commits with prefixes such as `feat:`, `fix:`, `docs:`, `chore:`, and `perf:`. Name branches with `feat/`, `fix/`, `docs/`, or `chore/`.
 

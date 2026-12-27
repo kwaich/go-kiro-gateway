@@ -903,6 +903,7 @@ PAYLOAD_SIZE_MAX_RETRIES=2
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `KIRO_DEFAULT_EFFORT` | `""` | Default native effort level (`low`, `medium`, `high`, `xhigh`, `max`) when client omits it |
+| `KIRO_IDE_VERSION` | `1.7.25` | Kiro IDE version advertised in `User-Agent` and `x-amz-user-agent` headers |
 | `OPENAI_API_MODE` | `responses` | OpenAI surface mode: `responses` or `chat` (`chat` makes `/v1/responses` return HTTP 501) |
 | `ACP_MAX_IDLE_SESSIONS` | `8` | Max warm idle `kiro-cli` sessions kept per model (`0` disables reuse) |
 | `FIRST_TOKEN_TIMEOUT` | `30` | Seconds to wait for the first streamed token before retrying |
