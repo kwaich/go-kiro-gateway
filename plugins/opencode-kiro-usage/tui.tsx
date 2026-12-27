@@ -2,7 +2,7 @@
 // OpenCode TUI plugin that renders Kiro account credits in the sidebar via GET /v1/usage.
 
 import { For, createSignal } from "solid-js"
-import { fetchUsage, formatUsageReport } from "./usage.ts"
+import { fetchUsage, formatUsageReport, parseRefreshIntervalMs } from "./usage.ts"
 
 const DEFAULT_REFRESH_MS = 60_000
 
@@ -10,11 +10,7 @@ export default {
   id: "kiro-usage",
   setup(context: any) {
     const options = context.options ?? {}
-    const parsedInterval = Number(options.refreshIntervalMs)
-    const refreshIntervalMs =
-      options.refreshIntervalMs !== undefined && Number.isFinite(parsedInterval) && parsedInterval >= 0
-        ? parsedInterval
-        : DEFAULT_REFRESH_MS
+    const refreshIntervalMs = parseRefreshIntervalMs(options.refreshIntervalMs, DEFAULT_REFRESH_MS)
 
     const [heading, setHeading] = createSignal("Kiro Usage")
     const [lines, setLines] = createSignal<string[]>(["Loading..."])
@@ -65,8 +61,8 @@ export default {
     const baseColor = () => context.theme?.text?.base
     const mutedColor = () => context.theme?.text?.muted
     const valueColor = () => {
-      if (tone() === "error") return "#e06c75"
-      if (tone() === "warning") return "#e5c07b"
+      if (tone() === "error") return context.theme?.text?.error ?? "#e06c75"
+      if (tone() === "warning") return context.theme?.text?.warning ?? "#e5c07b"
       return mutedColor()
     }
 

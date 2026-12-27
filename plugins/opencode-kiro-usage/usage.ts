@@ -26,9 +26,29 @@ export interface UsageOptions {
   apiKey?: unknown
 }
 
+const DEFAULT_BASE_URL = "http://127.0.0.1:8000"
+const MAX_ERROR_BODY_LEN = 160
+
+export function parseRefreshIntervalMs(value: unknown, fallback = 60_000): number {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return value
+  }
+  return fallback
+}
+
+function summarizeErrorBody(raw: string): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim()
+  if (collapsed.length <= MAX_ERROR_BODY_LEN) return collapsed
+  return `${collapsed.slice(0, MAX_ERROR_BODY_LEN - 3)}...`
+}
+
 export async function fetchUsage(options: UsageOptions, signal?: AbortSignal): Promise<UsageLimits> {
-  const baseURL = String(options.baseURL ?? "http://127.0.0.1:8000").replace(/\/+$/, "")
-  const apiKey = options.apiKey ?? process.env.PROXY_API_KEY
+  const rawBaseURL = typeof options.baseURL === "string" ? options.baseURL.trim() : ""
+  const baseURL = (rawBaseURL || DEFAULT_BASE_URL).replace(/\/+$/, "")
+
+  const rawOptionKey = typeof options.apiKey === "string" ? options.apiKey.trim() : ""
+  const rawEnvKey = typeof process.env.PROXY_API_KEY === "string" ? process.env.PROXY_API_KEY.trim() : ""
+  const apiKey = rawOptionKey || rawEnvKey
   if (!apiKey) throw new Error("Kiro usage needs PROXY_API_KEY or the apiKey option")
 
   const timeout = AbortSignal.timeout(15_000)
@@ -40,7 +60,8 @@ export async function fetchUsage(options: UsageOptions, signal?: AbortSignal): P
     signal: combined,
   })
   if (!response.ok) {
-    throw new Error(`Kiro usage failed: ${response.status} ${await response.text()}`)
+    const detail = summarizeErrorBody(await response.text())
+    throw new Error(detail ? `Kiro usage failed: ${response.status} ${detail}` : `Kiro usage failed: ${response.status}`)
   }
 
   return (await response.json()) as UsageLimits
@@ -53,10 +74,11 @@ function formatNumber(value: number): string {
 function formatResetDate(epochSeconds?: number): string | undefined {
   if (epochSeconds === undefined || !Number.isFinite(epochSeconds)) return undefined
   const date = new Date(epochSeconds * 1000)
-  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
+  const formatted = date.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
+  return `${formatted} UTC`
 }
 
-export function formatBreakdown(b: UsageBreakdown): string {
+function formatBreakdown(b: UsageBreakdown): string {
   const label = b.displayName || b.resourceType
   const used = b.currentUsageWithPrecision ?? b.currentUsage
   const limit = b.usageLimitWithPrecision ?? b.usageLimit
@@ -93,7 +115,7 @@ export function formatUsageReport(data: UsageLimits): { title: string; message: 
     return formatBreakdown(b)
   })
 
-  const anyBreakdownHasReset = data.usageBreakdowns.some((b) => b.nextDateReset !== undefined)
+  const anyBreakdownHasReset = data.usageBreakdowns.some((b) => formatResetDate(b.nextDateReset) !== undefined)
   if (!anyBreakdownHasReset) {
     const reset = formatResetDate(data.nextDateReset)
     if (reset) lines.push(`Resets ${reset}`)
