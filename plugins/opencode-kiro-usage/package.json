@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./tui": "./tui.ts"
+    "./tui": "./tui.tsx"
   },
   "scripts": {
     "test": "node --test usage.test.ts"
