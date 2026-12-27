@@ -22,6 +22,9 @@ cd plugins/go-kiro-gateway-models && npm ci && npm run check
 # Test the OpenCode web search plugin
 cd plugins/opencode-kiro-websearch && node --test index.test.ts
 
+# Test the OpenCode usage plugin
+cd plugins/opencode-kiro-usage && node --test usage.test.ts
+
 # Regenerate .claude/agents/*.md from .agents/personas/*.md
 ./.agents/sync-agents.sh
 ```
@@ -38,7 +41,7 @@ The gateway uses a shared core with thin API format adapters. Read `docs/ARCHITE
 - `gateway/internal/streaming/` parses `KiroEvent` streams with first-token retries in `core.go`, formats SSE responses in `openai.go`, `anthropic.go`, and `responses.go`, and collects non-streaming responses in `collect.go`.
 - `gateway/internal/backend/` defines the `Backend` interface and implements `HTTPBackend` for the Kiro HTTP API and `ACPBackend` for `kiro-cli` over JSON-RPC stdio.
 - `gateway/internal/` also contains `auth`, `cache`, `client`, `config`, `debug`, `errors`, `logging`, `middleware`, `models`, `parser`, `resolver`, `thinking`, `tokenizer`, and `truncation`.
-- `plugins/` holds the TypeScript plugins `go-kiro-gateway-models` and `opencode-kiro-websearch`.
+- `plugins/` holds the TypeScript plugins `go-kiro-gateway-models`, `opencode-kiro-websearch`, and `opencode-kiro-usage`.
 
 ## Conventions and gotchas
 

@@ -21,6 +21,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version
 - Model-aware HTTP 400 fallback that retries and caches models rejecting `additionalModelRequestFields`
 - ACP backend parity: `agent_thought_chunk`, `usage_update` and `_kiro.dev/metadata`, tool call `rawInput`, vision image blocks, multi-turn history formatting, dynamic model discovery from `session/new`, and `session/set_config_option` with fallback to `/model`
 - OpenCode plugin `plugins/opencode-kiro-websearch` that makes OpenCode's `websearch` tool use that route
+- OpenCode TUI plugin `plugins/opencode-kiro-usage` that displays Kiro credit quota in the sidebar (`sidebar.content`) and registers `/kiro-usage` via `GET /v1/usage` (zero LLM credits)
 - 32 MiB inbound request body limit (returning HTTP 413 when exceeded), enforced ahead of debug middleware
 
 ### Changed

@@ -24,7 +24,7 @@ git clone -b custom https://github.com/kwaich/go-kiro-gateway.git
 Summary of additions and fixes over `upstream/main` (full list in [CHANGELOG.md](CHANGELOG.md)):
 
 - **Native extended thinking & effort** (see [Thinking and Effort](#thinking-and-effort)) — sends thinking and effort in top-level `additionalModelRequestFields` and parses `reasoningContentEvent` frames; supports OpenAI `reasoning_effort`, Anthropic `output_config.effort`, `thinking.type: "adaptive"`, effort derived from `thinking.budget_tokens` (`thinking.type: "disabled"` suppresses defaults), and `KIRO_DEFAULT_EFFORT`.
-- **Kiro MCP, quota, & web search** (see [Plugins](#plugins)) — adds `GET /v1/usage`, `GET /v1/mcp/tools`, and `POST /v1/web_search` (HTTP backend only), plus transparent bounded server-side web search for Anthropic `web_search*` and OpenAI Responses `web_search*` tools, and [`plugins/opencode-kiro-websearch`](plugins/opencode-kiro-websearch/README.md).
+- **Kiro MCP, quota, & web search** (see [Plugins](#plugins)) — adds `GET /v1/usage`, `GET /v1/mcp/tools`, and `POST /v1/web_search` (HTTP backend only), plus transparent bounded server-side web search for Anthropic `web_search*` and OpenAI Responses `web_search*` tools, [`plugins/opencode-kiro-websearch`](plugins/opencode-kiro-websearch/README.md), and [`plugins/opencode-kiro-usage`](plugins/opencode-kiro-usage/README.md).
 - **Kiro protocol & model metadata** — exposes `display_name`, `description`, `rate_multiplier`, `rate_unit`, and `prompt_caching` in `/v1/models` with background refresh when `MODEL_CACHE_TTL` expires; propagates Anthropic `is_error` tool results as `status: "error"`; retries and caches models that reject `additionalModelRequestFields`; derives deterministic `conversationId` values; supports `tool_choice`; adds opt-in `KIRO_PROMPT_CACHING` and configurable `KIRO_AGENT_MODE`; adds `POST /v1/messages/count_tokens`; and parses `invalidStateEvent`, `supplementaryWebLinks`, and `references` stream frames.
 - **ACP backend parity** — adds `agent_thought_chunk` thinking, `usage_update` and `_kiro.dev/metadata` credit/context tracking, `rawInput` tool call arguments, image blocks, multi-turn history formatting, dynamic model discovery from `session/new`, and `session/set_config_option` with fallback to `/model`.
 - **Kiro compatibility & streaming fixes** — surfaces `CONTENT_FILTERED` refusals as errors instead of empty HTTP 200 responses; parses `{"name", "stop": true}` frames as tool stops; preserves full `Write` tool inputs in history instead of synthetic `File written` stubs; streams tool-call arguments in bounded SSE deltas and treats tool-call activity as the first streamed token; preserves HTTP/2 (`ForceAttemptHTTP2: true`) on the streaming transport; sends `aws-sdk-js/1.0.34` headers with configurable `KIRO_IDE_VERSION`.
@@ -561,7 +561,7 @@ VPN_PROXY_URL=192.168.1.100:8080
 | `/` | GET | Health check |
 | `/health` | GET | Detailed health check |
 | `/v1/models` | GET | List available models (includes `display_name`, `description`, `rate_multiplier`, `rate_unit`, `prompt_caching`, `context_window`, `max_output_tokens`, and `capabilities.input` when reported by Kiro; refreshes in the background when stale) |
-| `/v1/usage` | GET | Account subscription tier, reset date, and credit usage breakdown via Kiro `/getUsageLimits` (HTTP backend only) |
+| `/v1/usage` | GET | Account subscription tier, reset date, and credit usage breakdown via Kiro `/getUsageLimits` (HTTP backend only). For OpenCode, see [the usage plugin](plugins/opencode-kiro-usage/README.md) |
 | `/v1/responses` | POST | OpenAI Responses API (default; set `OPENAI_API_MODE=chat` to return HTTP 501) |
 | `/v1/web_search` | POST | Kiro web search, `{"query": "..."}` (HTTP backend only; 20s timeout, queries cut to 200 chars). Returns `{"results": [{"title", "url", "snippet", "publishedDate"?}]}`. For OpenCode, see [the plugin](plugins/opencode-kiro-websearch/README.md) |
 | `/v1/mcp/tools` | GET | List tools advertised by Kiro's `/mcp` endpoint (HTTP backend only; 20s timeout). Returns `{"tools": [...]}` |
@@ -668,6 +668,7 @@ Example to insert into your Claude `settings.json` file:
 
 - **[`plugins/go-kiro-gateway-models`](plugins/go-kiro-gateway-models)** — Dynamic model-discovery extension for **Pi** and **Oh My Pi**. Reads `GO_KIRO_GATEWAY_URL` (required) and `GO_KIRO_GATEWAY_API_KEY`, fetches `/v1/models`, and registers available models dynamically.
 - **[`plugins/opencode-kiro-websearch`](plugins/opencode-kiro-websearch/README.md)** — OpenCode plugin that backs the `websearch` tool with `POST /v1/web_search` (HTTP backend only, with optional fallback provider).
+- **[`plugins/opencode-kiro-usage`](plugins/opencode-kiro-usage/README.md)** — OpenCode v2 TUI plugin (configured in `~/.config/opencode/cli.json`) that shows Kiro credit quota in the sidebar (`sidebar.content`) and registers `/kiro-usage` via `GET /v1/usage` (HTTP backend only, zero LLM credits).
 
 ## Thinking and Effort
 
