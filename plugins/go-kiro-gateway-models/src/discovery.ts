@@ -22,6 +22,7 @@ interface GatewayCapabilitiesWire {
 interface GatewayModelWire {
   id?: unknown;
   name?: unknown;
+  display_name?: unknown;
   context_window?: unknown;
   max_output_tokens?: unknown;
   capabilities?: unknown;
@@ -45,6 +46,12 @@ function projectModel(row: GatewayModelWire & { id: string }): DiscoveredModel {
 
   if (typeof row.name === "string" && row.name.length > 0 && row.name.trim() === row.name) {
     model.name = row.name;
+  } else if (
+    typeof row.display_name === "string" &&
+    row.display_name.length > 0 &&
+    row.display_name.trim() === row.display_name
+  ) {
+    model.name = row.display_name;
   }
   if (typeof row.context_window === "number" && Number.isSafeInteger(row.context_window) && row.context_window > 0) {
     model.contextWindow = row.context_window;

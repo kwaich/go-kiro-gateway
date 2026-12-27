@@ -136,4 +136,28 @@ describe("discoverModels", () => {
       assertDiscoveryError("network"),
     );
   });
+
+  it("maps display_name when name is absent and prefers name when both are present", async () => {
+    const baseUrl = await serve((_request, response) => {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({
+        object: "list",
+        data: [
+          { id: "m-display", display_name: "Model Display Name" },
+          { id: "m-both", name: "Primary Name", display_name: "Fallback Display Name" },
+          { id: "m-blank", display_name: "   " },
+        ],
+      }));
+    });
+
+    const models = await discoverModels({ apiBaseUrl: baseUrl, bearerToken: "token", signal: AbortSignal.timeout(1_000) });
+    assert.deepEqual(
+      models.map((m) => ({ id: m.id, name: m.name })),
+      [
+        { id: "m-blank", name: "m-blank" },
+        { id: "m-both", name: "Primary Name" },
+        { id: "m-display", name: "Model Display Name" },
+      ],
+    );
+  });
 });
