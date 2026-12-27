@@ -11,7 +11,25 @@
 
 *Use LLM models from Kiro with Claude Code, OpenCode, Codex app, Cursor, Pi, Crush, Obsidian, OpenAI SDK, LangChain, and any other OpenAI or Anthropic compatible tools and services.*
 
-[Models](#supported-models) • [Features](#-features) • [Quick Start](#quick-start) • [Configuration](#configuration) • [ACP Mode](#-acp-mode-kiro-cli-backend) • [Plugins](#plugins)
+[Fork Changes](#fork-changes-vs-upstream) • [Models](#supported-models) • [Features](#-features) • [Quick Start](#quick-start) • [Configuration](#configuration) • [ACP Mode](#-acp-mode-kiro-cli-backend) • [Plugins](#plugins)
+
+## Fork Changes (vs. Upstream)
+
+The `custom` branch is a personal fork of [`chasedputnam/go-kiro-gateway`](https://github.com/chasedputnam/go-kiro-gateway) (`main` tracks upstream). The pre-built release binaries and `ghcr.io` images referenced below come from upstream — to run this version, build from source on `custom`:
+
+```bash
+git clone -b custom https://github.com/kwaich/go-kiro-gateway.git
+```
+
+Summary of additions and fixes over `upstream/main` (full list in [CHANGELOG.md](CHANGELOG.md)):
+
+- **Native extended thinking & effort** (see [Thinking and Effort](#thinking-and-effort)) — sends thinking and effort in top-level `additionalModelRequestFields` and parses `reasoningContentEvent` frames; supports OpenAI `reasoning_effort`, Anthropic `output_config.effort`, `thinking.type: "adaptive"`, effort derived from `thinking.budget_tokens` (`thinking.type: "disabled"` suppresses defaults), and `KIRO_DEFAULT_EFFORT`.
+- **Kiro web search & OpenCode plugin** (see [Plugins](#plugins)) — adds `POST /v1/web_search` backed by Kiro's `/mcp` endpoint (HTTP backend only) and [`plugins/opencode-kiro-websearch`](plugins/opencode-kiro-websearch/README.md) with an optional fallback provider.
+- **Kiro compatibility & streaming fixes** — surfaces `CONTENT_FILTERED` refusals as errors instead of empty HTTP 200 responses; parses `{"name", "stop": true}` frames as tool stops; preserves full `Write` tool inputs in history instead of synthetic `File written` stubs; streams tool-call arguments in bounded SSE deltas and treats tool-call activity as the first streamed token; preserves HTTP/2 (`ForceAttemptHTTP2: true`) on the streaming transport; sends `aws-sdk-js/1.0.34` headers with configurable `KIRO_IDE_VERSION`.
+- **Security & auth hardening** — protects all `/v1/*` routes by default with Bearer auth, fails closed when `PROXY_API_KEY` is empty, uses constant-time key comparison, trims `x-api-key` whitespace, enforces a 32 MiB inbound request body limit (HTTP 413) ahead of debug middleware, validates auth regions, and deduplicates concurrent 401/403 token refreshes.
+- **Performance, memory & token accounting** — uses `EncodeOrdinary` with UTF-8-safe chunking and a bounded token count cache, O(N) history trimming with precomputed per-message costs, fixed input-token budgeting and hidden-model alias lookups, a reused streaming transport, once-marshaled retry payloads, a 4 KiB error-drain cap, bounded `truncation.State` caches (1024 entries each), early buffer release, skipped debug body buffering when disabled, and `ctx.Done()`-guarded HTTP/ACP backend event sends.
+
+---
 
 ## Kiro Connectivity Options
 
