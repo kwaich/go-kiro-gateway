@@ -57,6 +57,7 @@ func run() error {
 	}
 	cfg.Version = version
 	client.SetKiroIDEVersion(cfg.KiroIDEVersion)
+	client.SetKiroAgentMode(cfg.KiroAgentMode)
 
 	// 2. Initialize structured logging.
 	logging.Init(cfg.LogLevel, nil)
@@ -100,13 +101,13 @@ func run() error {
 	// 7. Initialize debug logger.
 	debugLogger := debug.NewDebugLogger(cfg.DebugMode, cfg.DebugDir)
 
-	// 4b. Log the startup model fetch for debug visibility.
+	// Log the startup model fetch for debug visibility.
 	logStartupModels(debugLogger, modelCache)
 
-	// 8. Initialize truncation state.
+	// Initialize truncation state.
 	truncState := truncation.NewState()
 
-	// 9. Select and initialize backend.
+	// Select and initialize backend.
 	var b backend.Backend
 	if cfg.BackendMode == "acp" {
 		acpBackend, err := backend.NewACPBackend(cfg)
@@ -114,19 +115,32 @@ func run() error {
 			return fmt.Errorf("acp backend: %w", err)
 		}
 		b = acpBackend
+		discCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if acpModels, discErr := acpBackend.AvailableModels(discCtx); discErr != nil {
+			log.Warn().Err(discErr).Msg("ACP model discovery failed, keeping fallback model list")
+		} else if len(acpModels) > 0 {
+			modelCache.Update(acpModels)
+			log.Info().Int("count", len(acpModels)).Msg("Loaded models from ACP backend")
+		}
+		cancel()
 	} else {
 		b = backend.NewHTTPBackend(kiroClient)
 		log.Info().Msg("Backend: HTTP (Kiro API)")
 	}
 	defer b.Close()
 
-	// 10. Create server with all dependencies.
+	// Create server with all dependencies.
 	srv := server.New(cfg, authMgr, modelCache, modelResolver, b, debugLogger, truncState)
+	if cfg.BackendMode != "acp" {
+		srv.SetModelRefresher(func(ctx context.Context) ([]models.ModelInfo, error) {
+			return fetchModelsFromKiro(ctx, cfg, authMgr)
+		})
+	}
 
-	// 10. Print startup banner.
+	// Print startup banner.
 	printBanner(cfg)
 
-	// 11. Start server with graceful shutdown.
+	// Start server with graceful shutdown.
 	return startWithGracefulShutdown(srv, cfg)
 }
 
@@ -267,10 +281,15 @@ func fetchModelsFromKiro(ctx context.Context, cfg *config.Config, authMgr auth.A
 		MaxOutputTokens int `json:"maxOutputTokens"`
 	}
 	type kiroModel struct {
-		ModelID             string           `json:"modelId"`
-		MaxInputTokens      int              `json:"maxInputTokens"`
-		TokenLimits         *kiroTokenLimits `json:"tokenLimits"`
-		SupportedInputTypes []string         `json:"supportedInputTypes"`
+		ModelID             string                    `json:"modelId"`
+		ModelName           string                    `json:"modelName"`
+		Description         string                    `json:"description"`
+		RateMultiplier      *float64                  `json:"rateMultiplier"`
+		RateUnit            string                    `json:"rateUnit"`
+		PromptCaching       *models.PromptCachingInfo `json:"promptCaching"`
+		MaxInputTokens      int                       `json:"maxInputTokens"`
+		TokenLimits         *kiroTokenLimits          `json:"tokenLimits"`
+		SupportedInputTypes []string                  `json:"supportedInputTypes"`
 	}
 	type listModelsResponse struct {
 		Models []kiroModel `json:"models"`
@@ -300,12 +319,21 @@ func fetchModelsFromKiro(ctx context.Context, cfg *config.Config, authMgr auth.A
 		if maxInput <= 0 {
 			maxInput = cfg.DefaultMaxInputTokens
 		}
+		displayName := m.ModelName
+		if displayName == "" {
+			displayName = m.ModelID
+		}
 		result = append(result, models.ModelInfo{
 			ModelID:             m.ModelID,
+			ModelName:           m.ModelName,
+			Description:         m.Description,
+			RateMultiplier:      m.RateMultiplier,
+			RateUnit:            m.RateUnit,
+			PromptCaching:       m.PromptCaching,
 			MaxInputTokens:      maxInput,
 			MaxOutputTokens:     maxOutput,
 			SupportedInputTypes: m.SupportedInputTypes,
-			DisplayName:         m.ModelID,
+			DisplayName:         displayName,
 		})
 	}
 

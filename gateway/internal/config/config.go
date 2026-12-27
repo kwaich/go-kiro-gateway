@@ -42,6 +42,12 @@ type Config struct {
 	// Empty means use the built-in default.
 	KiroIDEVersion string
 
+	// KiroAgentMode sets the x-amzn-kiro-agent-mode header value.
+	KiroAgentMode string
+
+	// PromptCaching enables opt-in Kiro prompt caching checkpoints.
+	PromptCaching bool
+
 	// Timeouts
 	FirstTokenTimeout    time.Duration
 	FirstTokenMaxRetries int
@@ -146,6 +152,8 @@ func Load() (*Config, error) {
 
 	cfg.VPNProxyURL = envStr("VPN_PROXY_URL", "")
 	cfg.KiroIDEVersion = envStr("KIRO_IDE_VERSION", "1.7.25")
+	cfg.KiroAgentMode = envStr("KIRO_AGENT_MODE", "vibe")
+	cfg.PromptCaching = envBoolDefault("KIRO_PROMPT_CACHING", false)
 
 	cfg.FirstTokenTimeout = time.Duration(envFloat("FIRST_TOKEN_TIMEOUT", 30)) * time.Second
 	cfg.FirstTokenMaxRetries = envInt("FIRST_TOKEN_MAX_RETRIES", 3)

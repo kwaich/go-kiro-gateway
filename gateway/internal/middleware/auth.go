@@ -21,22 +21,27 @@ type apiKeyRoute struct {
 
 // protectedRoutes maps URL paths to their API key validation rules.
 var protectedRoutes = map[string]apiKeyRoute{
-	"/v1/models":           {acceptXAPIKey: false, useAnthropicError: false},
-	"/v1/chat/completions": {acceptXAPIKey: false, useAnthropicError: false},
-	"/v1/messages":         {acceptXAPIKey: true, useAnthropicError: true},
-	"/v1/responses":        {acceptXAPIKey: false, useAnthropicError: false},
-	"/v1/web_search":       {acceptXAPIKey: false, useAnthropicError: false},
+	"/v1/models":                {acceptXAPIKey: false, useAnthropicError: false},
+	"/v1/usage":                 {acceptXAPIKey: false, useAnthropicError: false},
+	"/v1/chat/completions":      {acceptXAPIKey: false, useAnthropicError: false},
+	"/v1/messages":              {acceptXAPIKey: true, useAnthropicError: true},
+	"/v1/messages/count_tokens": {acceptXAPIKey: true, useAnthropicError: true},
+	"/v1/responses":             {acceptXAPIKey: false, useAnthropicError: false},
+	"/v1/web_search":            {acceptXAPIKey: false, useAnthropicError: false},
+	"/v1/mcp/tools":             {acceptXAPIKey: false, useAnthropicError: false},
 }
 
 // Auth returns a chi-compatible middleware that validates the API key on
 // protected endpoints. Unprotected paths (e.g. /, /health) pass through
-// without any check.
+// without any check. Any /v1/* route not listed in protectedRoutes requires
+// Authorization: Bearer authentication by default.
 //
-// For OpenAI endpoints (/v1/models, /v1/chat/completions) the key must
-// be provided via the Authorization: Bearer header.
+// For OpenAI, usage, and MCP endpoints (/v1/models, /v1/usage,
+// /v1/chat/completions, /v1/responses, /v1/web_search,
+// /v1/mcp/tools) the key must be provided via the Authorization: Bearer header.
 //
-// For the Anthropic endpoint (/v1/messages) the key may be provided via
-// either the Authorization: Bearer header or the x-api-key header.
+// For Anthropic endpoints (/v1/messages, /v1/messages/count_tokens) the key
+// may be provided via either Authorization: Bearer or x-api-key.
 //
 // On failure the middleware returns HTTP 401 with a format-appropriate
 // JSON error body (OpenAI or Anthropic format).

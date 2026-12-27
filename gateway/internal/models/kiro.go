@@ -133,6 +133,14 @@ type ToolSpecification struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
+// PromptCachingInfo describes prompt caching capabilities reported by Kiro's
+// ListAvailableModels API.
+type PromptCachingInfo struct {
+	SupportsPromptCaching             bool `json:"supportsPromptCaching"`
+	MinimumTokensPerCacheCheckpoint   int  `json:"minimumTokensPerCacheCheckpoint,omitempty"`
+	MaximumCacheCheckpointsPerRequest int  `json:"maximumCacheCheckpointsPerRequest,omitempty"`
+}
+
 // ModelInfo holds metadata about a model available through the Kiro
 // API. It is used as the value type in the model metadata cache.
 //
@@ -141,9 +149,14 @@ type ToolSpecification struct {
 // size used for context usage percentage calculations. DisplayName
 // is the human-readable name shown in /v1/models responses.
 type ModelInfo struct {
-	ModelID             string   `json:"modelId"`
-	MaxInputTokens      int      `json:"maxInputTokens"`
-	MaxOutputTokens     int      `json:"maxOutputTokens,omitempty"`
-	SupportedInputTypes []string `json:"supportedInputTypes,omitempty"`
-	DisplayName         string   `json:"displayName"`
+	ModelID             string             `json:"modelId"`
+	ModelName           string             `json:"modelName,omitempty"`
+	Description         string             `json:"description,omitempty"`
+	RateMultiplier      *float64           `json:"rateMultiplier,omitempty"`
+	RateUnit            string             `json:"rateUnit,omitempty"`
+	PromptCaching       *PromptCachingInfo `json:"promptCaching,omitempty"`
+	MaxInputTokens      int                `json:"maxInputTokens"`
+	MaxOutputTokens     int                `json:"maxOutputTokens,omitempty"`
+	SupportedInputTypes []string           `json:"supportedInputTypes,omitempty"`
+	DisplayName         string             `json:"displayName"`
 }

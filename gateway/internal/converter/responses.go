@@ -22,9 +22,11 @@ import (
 
 // ConvertResponsesResult holds the output of ConvertResponsesRequest.
 type ConvertResponsesResult struct {
-	Messages     []UnifiedMessage
-	Tools        []UnifiedTool
-	SystemPrompt string
+	Messages           []UnifiedMessage
+	Tools              []UnifiedTool
+	ToolChoice         ToolChoice
+	SystemPrompt       string
+	HasServerWebSearch bool
 }
 
 // ---------------------------------------------------------------------------
@@ -62,15 +64,16 @@ func ConvertResponsesRequest(req models.ResponsesRequest, _ *config.Config) (*Co
 		messages = append(messages, msg)
 	}
 	systemPrompt := strings.TrimSpace(strings.Join(systemParts, "\n"))
-	tools := mergeResponsesTools(
-		convertResponsesTools(req.Tools),
-		convertResponsesAdditionalTools(req.Input),
-	)
+	topTools, topHasSearch := convertResponsesTools(req.Tools)
+	addTools, addHasSearch := convertResponsesAdditionalTools(req.Input)
+	tools := mergeResponsesTools(topTools, addTools)
 
 	return &ConvertResponsesResult{
-		Messages:     messages,
-		Tools:        tools,
-		SystemPrompt: systemPrompt,
+		Messages:           messages,
+		Tools:              tools,
+		ToolChoice:         ParseToolChoice(req.ToolChoice),
+		SystemPrompt:       systemPrompt,
+		HasServerWebSearch: topHasSearch || addHasSearch,
 	}, nil
 }
 
@@ -356,7 +359,7 @@ func convertResponsesMessageItem(item models.InputItem) UnifiedMessage {
 
 // convertResponsesAdditionalTools extracts Codex's per-request tool inventory
 // from input items of type "additional_tools".
-func convertResponsesAdditionalTools(input any) []UnifiedTool {
+func convertResponsesAdditionalTools(input any) ([]UnifiedTool, bool) {
 	var definitions []models.ResponsesTool
 
 	switch items := input.(type) {
@@ -388,12 +391,13 @@ func convertResponsesAdditionalTools(input any) []UnifiedTool {
 // convertResponsesTools converts Responses API tool definitions to the
 // unified format. Namespace entries are containers and are recursively
 // flattened because Kiro's tool protocol has no namespace wrapper.
-func convertResponsesTools(tools []models.ResponsesTool) []UnifiedTool {
+func convertResponsesTools(tools []models.ResponsesTool) ([]UnifiedTool, bool) {
 	if len(tools) == 0 {
-		return nil
+		return nil, false
 	}
 
 	var out []UnifiedTool
+	hasServerWebSearch := false
 	var appendTool func(models.ResponsesTool)
 	appendTool = func(t models.ResponsesTool) {
 		switch t.Type {
@@ -435,6 +439,10 @@ func convertResponsesTools(tools []models.ResponsesTool) []UnifiedTool {
 			})
 
 		default:
+			if strings.HasPrefix(t.Type, "web_search") {
+				hasServerWebSearch = true
+				return
+			}
 			log.Warn().Str("type", t.Type).Msg("Responses API: unsupported tool type, skipping")
 		}
 	}
@@ -443,9 +451,9 @@ func convertResponsesTools(tools []models.ResponsesTool) []UnifiedTool {
 		appendTool(tool)
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, hasServerWebSearch
 	}
-	return out
+	return out, hasServerWebSearch
 }
 
 // mergeResponsesTools combines top-level and additional tool inventories while

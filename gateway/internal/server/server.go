@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/auth"
@@ -17,6 +18,7 @@ import (
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/config"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/debug"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/middleware"
+	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/models"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/resolver"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/truncation"
 	"github.com/go-chi/chi/v5"
@@ -38,8 +40,25 @@ type Server struct {
 	truncState          *truncation.State
 	maxRequestBodyBytes int64
 
+	modelRefresher   func(ctx context.Context) ([]models.ModelInfo, error)
+	refreshingModels atomic.Bool
+
 	mu         sync.Mutex
 	httpServer *http.Server
+}
+
+// SetModelRefresher registers a callback invoked asynchronously when
+// /v1/models is requested and the model cache is stale.
+func (s *Server) SetModelRefresher(fn func(ctx context.Context) ([]models.ModelInfo, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.modelRefresher = fn
+}
+
+func (s *Server) getModelRefresher() func(ctx context.Context) ([]models.ModelInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.modelRefresher
 }
 
 func (s *Server) maxBodyBytes() int64 {
@@ -64,8 +83,8 @@ func (s *Server) limitRequestBody(next http.Handler) http.Handler {
 }
 
 // New creates a Server with all dependencies injected, wires the chi
-// router with the middleware stack (CORS → Auth → Debug), and registers
-// all route groups.
+// router with the middleware stack (CORS → Auth → BodyLimit → Debug), and
+// registers all route groups.
 func New(
 	cfg *config.Config,
 	authMgr auth.AuthManager,
@@ -140,20 +159,22 @@ func (s *Server) buildRouter() chi.Router {
 	r.Use(s.limitRequestBody)
 	r.Use(debug.Middleware(s.debugLogger))
 
-	// Health routes — these pass through the auth middleware without
-	// validation because the Auth middleware skips paths not in its
-	// protectedRoutes map.
+	// Health routes pass through Auth without validation because they are
+	// outside /v1/* and not in protectedRoutes.
 	r.Get("/", s.handleRoot)
 	r.Get("/health", s.handleHealth)
 
 	// OpenAI-compatible API routes.
 	r.Get("/v1/models", s.handleListModels)
+	r.Get("/v1/usage", s.handleUsage)
 	r.Post("/v1/chat/completions", s.handleChatCompletions)
 	r.Post("/v1/responses", s.handleResponses)
 	r.Post("/v1/web_search", s.handleWebSearch)
+	r.Get("/v1/mcp/tools", s.handleListMCPTools)
 
 	// Anthropic-compatible API routes.
 	r.Post("/v1/messages", s.handleMessages)
+	r.Post("/v1/messages/count_tokens", s.handleCountTokens)
 
 	return r
 }

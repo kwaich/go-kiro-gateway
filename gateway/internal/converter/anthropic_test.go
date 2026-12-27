@@ -717,7 +717,7 @@ func TestConvertAnthropicTools_Basic(t *testing.T) {
 			},
 		},
 	}
-	result := convertAnthropicTools(tools)
+	result, _ := convertAnthropicTools(tools)
 	if len(result) != 1 {
 		t.Fatalf("expected 1 tool, got %d", len(result))
 	}
@@ -736,7 +736,7 @@ func TestConvertAnthropicTools_NilSchema(t *testing.T) {
 	tools := []models.AnthropicTool{
 		{Name: "no_params", Description: "No parameters"},
 	}
-	result := convertAnthropicTools(tools)
+	result, _ := convertAnthropicTools(tools)
 	if len(result) != 1 {
 		t.Fatal("expected 1 tool")
 	}
@@ -746,9 +746,9 @@ func TestConvertAnthropicTools_NilSchema(t *testing.T) {
 }
 
 func TestConvertAnthropicTools_Empty(t *testing.T) {
-	result := convertAnthropicTools(nil)
-	if result != nil {
-		t.Fatal("expected nil for empty tools")
+	result, hasSearch := convertAnthropicTools(nil)
+	if result != nil || hasSearch {
+		t.Fatal("expected nil, false for empty tools")
 	}
 }
 
@@ -757,9 +757,23 @@ func TestConvertAnthropicTools_Multiple(t *testing.T) {
 		{Name: "tool1", Description: "First", InputSchema: map[string]any{"type": "object"}},
 		{Name: "tool2", Description: "Second", InputSchema: map[string]any{"type": "object"}},
 	}
-	result := convertAnthropicTools(tools)
-	if len(result) != 2 {
-		t.Fatalf("expected 2 tools, got %d", len(result))
+	result, hasSearch := convertAnthropicTools(tools)
+	if len(result) != 2 || hasSearch {
+		t.Fatalf("expected 2 tools and no server web search, got %d, %v", len(result), hasSearch)
+	}
+}
+
+func TestConvertAnthropicTools_DetectsServerWebSearch(t *testing.T) {
+	tools := []models.AnthropicTool{
+		{Type: "web_search_20250305", Name: "web_search"},
+		{Name: "get_weather", InputSchema: map[string]any{"type": "object"}},
+	}
+	result, hasSearch := convertAnthropicTools(tools)
+	if !hasSearch {
+		t.Fatal("expected hasSearch=true for web_search_20250305")
+	}
+	if len(result) != 1 || result[0].Name != "get_weather" {
+		t.Fatalf("unexpected remaining tools: %+v", result)
 	}
 }
 

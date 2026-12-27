@@ -48,16 +48,29 @@ type ModelCache interface {
 	// still functional. displayName is the model ID exposed to clients,
 	// internalID is the Kiro-internal identifier.
 	AddHiddenModel(displayName, internalID string)
+
+	// IsStale reports whether cached model metadata is older than TTL.
+	IsStale() bool
+
+	// MarkAdditionalFieldsUnsupported records that a model rejected
+	// additionalModelRequestFields with HTTP 400.
+	MarkAdditionalFieldsUnsupported(modelID string)
+
+	// SupportsAdditionalFields reports whether additionalModelRequestFields
+	// should be sent for modelID. Defaults to true.
+	SupportsAdditionalFields(modelID string) bool
 }
 
 // modelInfoCache is the concrete implementation of ModelCache.
 type modelInfoCache struct {
-	mu                    sync.RWMutex
-	models                map[string]models.ModelInfo
-	aliases               map[string]string // internalID -> displayName for hidden models
-	lastUpdate            time.Time
-	ttl                   time.Duration
-	defaultMaxInputTokens int
+	mu                          sync.RWMutex
+	models                      map[string]models.ModelInfo
+	aliases                     map[string]string // internalID -> displayName for hidden models
+	hiddenModels                map[string]string // displayName -> internalID for re-application on Update
+	unsupportedAdditionalFields map[string]bool
+	lastUpdate                  time.Time
+	ttl                         time.Duration
+	defaultMaxInputTokens       int
 }
 
 // New creates a new ModelCache with the given TTL. If ttl is zero,
@@ -77,22 +90,34 @@ func NewWithDefault(ttl time.Duration, defaultMax int) ModelCache {
 		defaultMax = defaultMaxInputTokens
 	}
 	return &modelInfoCache{
-		models:                make(map[string]models.ModelInfo),
-		aliases:               make(map[string]string),
-		ttl:                   ttl,
-		defaultMaxInputTokens: defaultMax,
+		models:                      make(map[string]models.ModelInfo),
+		aliases:                     make(map[string]string),
+		hiddenModels:                make(map[string]string),
+		unsupportedAdditionalFields: make(map[string]bool),
+		ttl:                         ttl,
+		defaultMaxInputTokens:       defaultMax,
 	}
 }
 
-// Update replaces all cached models with the provided slice. It records
-// the current time as the last update timestamp.
+// Update replaces all cached models with the provided slice and re-applies
+// configured hidden models that are absent from modelList. It records the
+// current time as the last update timestamp.
 func (c *modelInfoCache) Update(modelList []models.ModelInfo) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	newModels := make(map[string]models.ModelInfo, len(modelList))
+	newModels := make(map[string]models.ModelInfo, len(modelList)+len(c.hiddenModels))
 	for _, m := range modelList {
 		newModels[m.ModelID] = m
+	}
+	for displayName := range c.hiddenModels {
+		if _, exists := newModels[displayName]; !exists {
+			newModels[displayName] = models.ModelInfo{
+				ModelID:        displayName,
+				MaxInputTokens: c.defaultMaxInputTokens,
+				DisplayName:    displayName,
+			}
+		}
 	}
 	c.models = newModels
 	c.lastUpdate = time.Now()
@@ -168,6 +193,7 @@ func (c *modelInfoCache) AddHiddenModel(displayName, internalID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.hiddenModels[displayName] = internalID
 	if _, exists := c.models[displayName]; !exists {
 		c.models[displayName] = models.ModelInfo{
 			ModelID:        displayName,
@@ -180,6 +206,39 @@ func (c *modelInfoCache) AddHiddenModel(displayName, internalID string) {
 			c.aliases[internalID] = displayName
 		}
 	}
+}
+
+// MarkAdditionalFieldsUnsupported marks modelID (and any resolved hidden-model
+// alias) as rejecting additionalModelRequestFields.
+func (c *modelInfoCache) MarkAdditionalFieldsUnsupported(modelID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.unsupportedAdditionalFields[modelID] = true
+	if displayName, aliased := c.aliases[modelID]; aliased {
+		c.unsupportedAdditionalFields[displayName] = true
+	}
+	if internalID, ok := c.hiddenModels[modelID]; ok && internalID != "" {
+		c.unsupportedAdditionalFields[internalID] = true
+	}
+}
+
+// SupportsAdditionalFields reports whether modelID accepts
+// additionalModelRequestFields. Defaults to true.
+func (c *modelInfoCache) SupportsAdditionalFields(modelID string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.unsupportedAdditionalFields[modelID] {
+		return false
+	}
+	if displayName, aliased := c.aliases[modelID]; aliased && c.unsupportedAdditionalFields[displayName] {
+		return false
+	}
+	if internalID, ok := c.hiddenModels[modelID]; ok && internalID != "" && c.unsupportedAdditionalFields[internalID] {
+		return false
+	}
+	return true
 }
 
 // IsStale reports whether the cache data is older than the configured TTL,

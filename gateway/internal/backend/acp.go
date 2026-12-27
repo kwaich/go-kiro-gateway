@@ -1,9 +1,8 @@
 // Package backend — ACP backend implementation.
 //
 // ACPBackend spawns kiro-cli as a subprocess and communicates with it over
-// JSON-RPC 2.0 via stdin/stdout. Each call to Complete creates a new ACP
-// session, sends the prompt, streams back KiroEvents, and discards the
-// session when done (stateless per request).
+// JSON-RPC 2.0 via stdin/stdout. It pools idle sessions per model and clears
+// them with /clear on reuse.
 package backend
 
 import (
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/config"
+	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/models"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/streaming"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -38,14 +38,19 @@ type ACPBackend struct {
 	cfg    *config.Config
 	logger zerolog.Logger
 
-	mu      sync.Mutex              // serialises JSON-RPC writes
-	nextID  atomic.Int64            // monotonically increasing request IDs
-	pending sync.Map                // int64 → chan *rpcMessage (in-flight requests)
-	notifs  sync.Map                // string (sessionID) → chan *SessionNotification
+	mu      sync.Mutex   // serialises JSON-RPC writes
+	nextID  atomic.Int64 // monotonically increasing request IDs
+	pending sync.Map     // int64 → chan *rpcMessage (in-flight requests)
+	notifs  sync.Map     // string (sessionID) → chan *SessionNotification
 
 	poolMu      sync.Mutex          // guards idleByModel
 	idleByModel map[string][]string // kiro model id ("" = default) → idle session IDs
 	maxIdle     int                 // max idle sessions per model; 0 disables reuse
+
+	capsMu            sync.RWMutex
+	hasModelConfigOpt bool
+	effortConfigID    string
+	discoveredModels  []models.ModelInfo
 
 	done chan struct{} // closed when subprocess exits
 }
@@ -120,7 +125,7 @@ func (b *ACPBackend) Close() error {
 	if b.cmd == nil || b.cmd.Process == nil {
 		return nil
 	}
-	// Send SIGTERM, then wait for the subprocess-exit watcher to signal b.done.
+	// Send SIGINT, then wait for the subprocess-exit watcher to signal b.done.
 	// We reuse the existing watcher goroutine (which calls cmd.Wait()) rather than
 	// calling Wait() a second time, which would return an error on most platforms.
 	_ = b.cmd.Process.Signal(os.Interrupt)
@@ -136,8 +141,9 @@ func (b *ACPBackend) Close() error {
 // Complete — per-request session flow
 // ---------------------------------------------------------------------------
 
-// Complete creates a new ACP session, sends the prompt, and returns a channel
-// of KiroEvents. The channel is closed on TurnEnd or context cancellation.
+// Complete checks out an ACP session (reusing a cleared idle session when
+// available), sends the prompt, and returns a channel of KiroEvents. The
+// channel is closed on turn end or context cancellation.
 func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streaming.KiroEvent, error) {
 	// Check subprocess is alive.
 	select {
@@ -146,41 +152,53 @@ func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streami
 	default:
 	}
 
-	// 1. Check out a session for the target model — a cleared idle session from
-	//    the pool, or a freshly created one with the model selected.
+	// Check out a session for the target model.
 	key := modelKey(req.Model)
 	sessionID, poolKey, reused, err := b.checkoutSession(ctx, key)
 	if err != nil {
 		return nil, err
 	}
 
-	// 3. Subscribe to notifications BEFORE sending the prompt so no streamed
-	//    updates are missed. notifCh is not closed here — the drain goroutine is
-	//    its only reader and dispatchLoop sends non-blocking, so deleting it from
-	//    the map (below) is enough to stop delivery without risking a
-	//    send-on-closed-channel panic.
+	// Apply requested effort via session/set_config_option when supported.
+	if effort := extractRequestedEffort(req.Payload); effort != "" {
+		b.capsMu.RLock()
+		effortID := b.effortConfigID
+		b.capsMu.RUnlock()
+		if effortID != "" {
+			if err := b.sessionSetConfigOption(ctx, sessionID, effortID, effort); err != nil {
+				b.logger.Warn().Err(err).Str("effort", effort).Msg("ACP: session/set_config_option for effort failed")
+			}
+		}
+	}
+
+	// Subscribe to notifications BEFORE sending the prompt so no streamed
+	// updates are missed. notifCh is not closed here — the drain goroutine is
+	// its only reader and dispatchLoop sends non-blocking, so deleting it from
+	// the map (below) is enough to stop delivery without risking a
+	// send-on-closed-channel panic.
 	notifCh := make(chan *SessionNotification, 64)
 	b.notifs.Store(sessionID, notifCh)
 
-	promptText := extractPromptText(req.Payload)
-	if promptText == "" {
-		b.logger.Warn().Str("session_id", sessionID).Msg("ACP: extractPromptText returned empty string; sending empty prompt to kiro-cli")
+	promptBlocks := extractPromptBlocks(req.Payload)
+	if len(promptBlocks) == 0 {
+		b.logger.Warn().Str("session_id", sessionID).Msg("ACP: extractPromptBlocks returned empty slice; sending empty prompt to kiro-cli")
+		promptBlocks = []map[string]any{{"type": "text", "text": ""}}
 	}
 
-	// 4. Issue session/prompt concurrently with the notification drain. The
-	//    prompt response carries stopReason and only returns after all updates
-	//    have streamed, so it must not be awaited ahead of reading updates.
+	// Issue session/prompt concurrently with the notification drain. The
+	// prompt response carries stopReason and only returns after all updates
+	// have streamed, so it must not be awaited ahead of reading updates.
 	type promptResult struct {
 		stopReason string
 		err        error
 	}
 	promptDone := make(chan promptResult, 1)
 	go func() {
-		stopReason, err := b.sessionPrompt(ctx, sessionID, promptText)
+		stopReason, err := b.sessionPromptBlocks(ctx, sessionID, promptBlocks)
 		promptDone <- promptResult{stopReason: stopReason, err: err}
 	}()
 
-	// 5. Translate notifications to KiroEvents until the prompt turn completes.
+	// Translate notifications to KiroEvents until the prompt turn completes.
 	events := make(chan streaming.KiroEvent, 64)
 	start := time.Now()
 	go func() {
@@ -206,6 +224,12 @@ func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streami
 			_ = b.sessionCancel(cancelCtx, sessionID)
 		}
 
+		type toolCallSeen struct {
+			name    string
+			hasArgs bool
+		}
+		seenTools := make(map[string]*toolCallSeen)
+
 		emit := func(notif *SessionNotification) bool {
 			update, err := ParseUpdate(notif.Update)
 			if err != nil {
@@ -221,19 +245,92 @@ func (b *ACPBackend) Complete(ctx context.Context, req *Request) (<-chan streami
 					Type:    streaming.EventTypeContent,
 					Content: u.Content.Text,
 				})
+			case *AgentThoughtChunk:
+				if u.Content.Text == "" {
+					return true
+				}
+				return sendEvent(streaming.KiroEvent{
+					Type:            streaming.EventTypeThinking,
+					ThinkingContent: u.Content.Text,
+				})
+			case *UsageUpdate:
+				if credits := u.resolvedCredits(); credits > 0 {
+					if !sendEvent(streaming.KiroEvent{
+						Type:  streaming.EventTypeUsage,
+						Usage: &streaming.UsageInfo{Credits: credits},
+					}) {
+						return false
+					}
+				}
+				if pct := u.resolvedContextPct(); pct > 0 {
+					if !sendEvent(streaming.KiroEvent{
+						Type:                   streaming.EventTypeContent,
+						ContextUsagePercentage: pct,
+					}) {
+						return false
+					}
+				}
 			case *ToolCallNotification:
-				if u.Status == "pending" || u.Status == "in_progress" {
-					return sendEvent(streaming.KiroEvent{
-						Type: streaming.EventTypeToolCall,
-						ToolCall: &streaming.ToolCallInfo{
-							ID:        u.ToolCallID,
-							Name:      u.Title,
-							Arguments: "{}",
-						},
-					})
+				name := u.Name
+				if name == "" {
+					name = u.Title
+				}
+				args, hasArgs := normalizeACPRawInput(u.RawInput)
+				if u.Status == "pending" || u.Status == "in_progress" || hasArgs {
+					state, exists := seenTools[u.ToolCallID]
+					if !exists {
+						seenTools[u.ToolCallID] = &toolCallSeen{name: name, hasArgs: hasArgs}
+						return sendEvent(streaming.KiroEvent{
+							Type: streaming.EventTypeToolCall,
+							ToolCall: &streaming.ToolCallInfo{
+								ID:        u.ToolCallID,
+								Name:      name,
+								Arguments: args,
+							},
+						})
+					}
+					if name != "" {
+						state.name = name
+					}
+					if hasArgs && !state.hasArgs {
+						state.hasArgs = true
+						return sendEvent(streaming.KiroEvent{
+							Type: streaming.EventTypeToolCall,
+							ToolCall: &streaming.ToolCallInfo{
+								ID:        u.ToolCallID,
+								Name:      state.name,
+								Arguments: args,
+							},
+						})
+					}
 				}
 			case *ToolCallUpdate:
-				// Progress update — no KiroEvent equivalent, skip.
+				args, hasArgs := normalizeACPRawInput(u.RawInput)
+				if !hasArgs {
+					return true
+				}
+				state, exists := seenTools[u.ToolCallID]
+				name := u.Name
+				if name == "" {
+					name = u.Title
+				}
+				if exists {
+					if name == "" {
+						name = state.name
+					}
+					state.name = name
+					state.hasArgs = true
+				} else {
+					seenTools[u.ToolCallID] = &toolCallSeen{name: name, hasArgs: true}
+				}
+				return sendEvent(streaming.KiroEvent{
+					Type: streaming.EventTypeToolCall,
+					ToolCall: &streaming.ToolCallInfo{
+						ID:        u.ToolCallID,
+						Name:      name,
+						Arguments: args,
+					},
+				})
 			}
 			return true
 		}
@@ -370,13 +467,93 @@ func (b *ACPBackend) sessionNew(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var r struct {
-		SessionID string `json:"sessionId"`
-	}
+	var r SessionNewResult
 	if err := json.Unmarshal(result, &r); err != nil {
 		return "", fmt.Errorf("acp: parse session/new result: %w", err)
 	}
+	b.recordSessionCapabilities(&r)
 	return r.SessionID, nil
+}
+
+func (b *ACPBackend) recordSessionCapabilities(r *SessionNewResult) {
+	b.capsMu.Lock()
+	defer b.capsMu.Unlock()
+
+	var discovered []models.ModelInfo
+	seen := make(map[string]struct{})
+	addModel := func(id, name, desc string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		display := name
+		if display == "" {
+			display = id
+		}
+		discovered = append(discovered, models.ModelInfo{
+			ModelID:        id,
+			ModelName:      name,
+			Description:    desc,
+			MaxInputTokens: b.cfg.DefaultMaxInputTokens,
+			DisplayName:    display,
+		})
+	}
+
+	for _, opt := range r.ConfigOptions {
+		switch opt.ID {
+		case "model":
+			b.hasModelConfigOpt = true
+			for _, choice := range opt.Options {
+				addModel(choice.Value, choice.Name, "")
+			}
+		case "effort", "reasoning_effort":
+			b.effortConfigID = opt.ID
+		}
+	}
+	if r.Models != nil {
+		for _, m := range r.Models.AvailableModels {
+			id := m.ModelID
+			if id == "" {
+				id = m.ID
+			}
+			addModel(id, m.Name, m.Description)
+		}
+	}
+	if len(discovered) > 0 {
+		b.discoveredModels = discovered
+	}
+}
+
+// AvailableModels returns models advertised by kiro-cli's session/new response,
+// warming one pooled session if none have been opened yet.
+func (b *ACPBackend) AvailableModels(ctx context.Context) ([]models.ModelInfo, error) {
+	b.capsMu.RLock()
+	cached := append([]models.ModelInfo(nil), b.discoveredModels...)
+	b.capsMu.RUnlock()
+	if len(cached) > 0 {
+		return cached, nil
+	}
+	id, err := b.sessionNew(ctx)
+	if err != nil {
+		return nil, err
+	}
+	b.returnSession("", id)
+	b.capsMu.RLock()
+	defer b.capsMu.RUnlock()
+	return append([]models.ModelInfo(nil), b.discoveredModels...), nil
+}
+
+func (b *ACPBackend) sessionSetConfigOption(ctx context.Context, sessionID, configID, value string) error {
+	_, err := b.call(ctx, "session/set_config_option", map[string]any{
+		"sessionId": sessionID,
+		"configId":  configID,
+		"value":     value,
+	})
+	return err
 }
 
 // checkoutSession returns a session ready for a fresh turn for the given model
@@ -440,10 +617,19 @@ func (b *ACPBackend) clearSession(ctx context.Context, sessionID string) error {
 }
 
 // selectModelKiro switches the session to kiroModel (already in kiro-cli's
-// naming) via the `/model` slash command. kiro-cli has no session/set_model
-// method (sending one crashes the subprocess), so selection is just another
-// prompt turn whose output is discarded.
+// naming). When session/new advertised a "model" config option it tries
+// session/set_config_option first and falls back to the `/model` slash command.
 func (b *ACPBackend) selectModelKiro(ctx context.Context, sessionID, kiroModel string) error {
+	b.capsMu.RLock()
+	useConfigOpt := b.hasModelConfigOpt
+	b.capsMu.RUnlock()
+	if useConfigOpt {
+		if err := b.sessionSetConfigOption(ctx, sessionID, "model", kiroModel); err == nil {
+			return nil
+		} else {
+			b.logger.Warn().Err(err).Str("model", kiroModel).Msg("ACP: session/set_config_option failed, falling back to /model")
+		}
+	}
 	out, err := b.runCommandTurn(ctx, sessionID, "/model "+kiroModel)
 	if err != nil {
 		return err
@@ -543,11 +729,15 @@ func isAllDigits(s string) bool {
 // response (carrying stopReason) is the completion signal, not a notification.
 // Callers must therefore drive this concurrently with the notification drain.
 func (b *ACPBackend) sessionPrompt(ctx context.Context, sessionID, text string) (string, error) {
+	return b.sessionPromptBlocks(ctx, sessionID, []map[string]any{
+		{"type": "text", "text": text},
+	})
+}
+
+func (b *ACPBackend) sessionPromptBlocks(ctx context.Context, sessionID string, blocks []map[string]any) (string, error) {
 	result, err := b.call(ctx, "session/prompt", map[string]any{
 		"sessionId": sessionID,
-		"prompt": []map[string]any{
-			{"type": "text", "text": text},
-		},
+		"prompt":    blocks,
 	})
 	if err != nil {
 		return "", err
@@ -642,6 +832,37 @@ func (b *ACPBackend) dispatchLoop() {
 					b.logger.Warn().Str("session_id", notif.SessionID).Msg("ACP: notification channel full, dropping")
 				}
 			}
+		} else if msg.Method == "_kiro.dev/metadata" {
+			var meta KiroMetadataNotification
+			if err := json.Unmarshal(msg.Params, &meta); err != nil {
+				b.logger.Warn().Err(err).Msg("ACP: failed to parse _kiro.dev/metadata params")
+				continue
+			}
+			credits := meta.Credits
+			if credits == 0 {
+				for _, m := range meta.Meterings {
+					credits += m.Usage
+				}
+			}
+			if credits == 0 && meta.ContextUsagePercentage == 0 {
+				continue
+			}
+			rawUpdate, err := json.Marshal(UsageUpdate{
+				SessionUpdate:          "usage_update",
+				Credits:                credits,
+				ContextUsagePercentage: meta.ContextUsagePercentage,
+			})
+			if err != nil {
+				continue
+			}
+			if ch, ok := b.notifs.Load(meta.SessionID); ok {
+				notif := &SessionNotification{SessionID: meta.SessionID, Update: rawUpdate}
+				select {
+				case ch.(chan *SessionNotification) <- notif:
+				default:
+					b.logger.Warn().Str("session_id", meta.SessionID).Msg("ACP: notification channel full, dropping")
+				}
+			}
 		}
 	}
 }
@@ -674,6 +895,175 @@ func (b *ACPBackend) drainStderr(r io.Reader) {
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		b.logger.Warn().Str("stderr", scanner.Text()).Msg("kiro-cli stderr")
+	}
+}
+
+func normalizeACPRawInput(raw json.RawMessage) (string, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "{}", false
+	}
+	var valid json.RawMessage
+	if json.Unmarshal([]byte(trimmed), &valid) != nil {
+		return "{}", false
+	}
+	return string(valid), true
+}
+
+func extractRequestedEffort(payload map[string]any) string {
+	extra, ok := payload["additionalModelRequestFields"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	oc, ok := extra["output_config"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	effort, _ := oc["effort"].(string)
+	return strings.TrimSpace(effort)
+}
+
+func extractPromptBlocks(payload map[string]any) []map[string]any {
+	currentText := extractPromptText(payload)
+	historyText := formatKiroHistoryForACP(payload)
+
+	var text string
+	switch {
+	case historyText != "" && currentText != "":
+		text = "[Conversation history]\n" + historyText + "\n\n[Current request]\n" + currentText
+	case historyText != "":
+		text = "[Conversation history]\n" + historyText
+	default:
+		text = currentText
+	}
+
+	var blocks []map[string]any
+	if text != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": text})
+	}
+	for _, img := range extractKiroImagesForACP(payload) {
+		blocks = append(blocks, img)
+	}
+	return blocks
+}
+
+func extractKiroImagesForACP(payload map[string]any) []map[string]any {
+	cs, ok := payload["conversationState"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	cm, ok := cs["currentMessage"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	uim, ok := cm["userInputMessage"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	images, ok := uim["images"].([]map[string]any)
+	if !ok {
+		rawSlice, ok2 := uim["images"].([]any)
+		if !ok2 {
+			return nil
+		}
+		for _, item := range rawSlice {
+			if m, ok3 := item.(map[string]any); ok3 {
+				images = append(images, m)
+			}
+		}
+	}
+	out := make([]map[string]any, 0, len(images))
+	for _, img := range images {
+		format, _ := img["format"].(string)
+		src, _ := img["source"].(map[string]any)
+		data, _ := src["bytes"].(string)
+		if data == "" {
+			continue
+		}
+		if format == "" {
+			format = "png"
+		}
+		out = append(out, map[string]any{
+			"type":     "image",
+			"data":     data,
+			"mimeType": "image/" + format,
+		})
+	}
+	return out
+}
+
+func formatKiroHistoryForACP(payload map[string]any) string {
+	cs, ok := payload["conversationState"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	var entries []map[string]any
+	switch h := cs["history"].(type) {
+	case []map[string]any:
+		entries = h
+	case []any:
+		for _, item := range h {
+			if m, ok2 := item.(map[string]any); ok2 {
+				entries = append(entries, m)
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, entry := range entries {
+		if uim, ok := entry["userInputMessage"].(map[string]any); ok {
+			content, _ := uim["content"].(string)
+			sb.WriteString("User: ")
+			sb.WriteString(content)
+			if ctxMap, ok := uim["userInputMessageContext"].(map[string]any); ok {
+				for _, tr := range mapSlice(ctxMap["toolResults"]) {
+					id, _ := tr["toolUseId"].(string)
+					sb.WriteString(fmt.Sprintf("\n[Tool result %s]", id))
+					for _, c := range mapSlice(tr["content"]) {
+						if t, _ := c["text"].(string); t != "" {
+							sb.WriteString(": ")
+							sb.WriteString(t)
+						}
+					}
+				}
+			}
+			sb.WriteByte('\n')
+		} else if arm, ok := entry["assistantResponseMessage"].(map[string]any); ok {
+			content, _ := arm["content"].(string)
+			sb.WriteString("Assistant: ")
+			sb.WriteString(content)
+			for _, tu := range mapSlice(arm["toolUses"]) {
+				name, _ := tu["name"].(string)
+				sb.WriteString(fmt.Sprintf("\n[Tool call %s]", name))
+				if inp, ok := tu["input"]; ok && inp != nil {
+					if b, err := json.Marshal(inp); err == nil {
+						sb.WriteByte(' ')
+						sb.Write(b)
+					}
+				}
+			}
+			sb.WriteByte('\n')
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func mapSlice(v any) []map[string]any {
+	switch s := v.(type) {
+	case []map[string]any:
+		return s
+	case []any:
+		out := make([]map[string]any, 0, len(s))
+		for _, item := range s {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	default:
+		return nil
 	}
 }
 

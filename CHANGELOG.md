@@ -12,6 +12,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version
 - Native extended thinking and effort via top-level `additionalModelRequestFields`: accepts OpenAI `reasoning_effort`, Anthropic `output_config.effort`, `thinking.type: "adaptive"`, and effort derived from `thinking.budget_tokens` (`thinking.type: "disabled"` suppresses defaults)
 - `KIRO_DEFAULT_EFFORT` configuration option (`low`, `medium`, `high`, `xhigh`, `max`) to apply a default native effort when clients omit one
 - `POST /v1/web_search`, which searches with Kiro web search (HTTP backend only)
+- `GET /v1/usage` and `GET /v1/mcp/tools` backed by Kiro's `/getUsageLimits` and `/mcp` endpoints (HTTP backend only; return HTTP 501 on ACP)
+- `POST /v1/messages/count_tokens` for local Anthropic input token estimation without calling Kiro
+- Transparent bounded server-side web search loop (up to 3 rounds) for Anthropic `web_search*` and OpenAI Responses `web_search*` tool definitions
+- Extended `/v1/models` metadata (`display_name`, `description`, `rate_multiplier`, `rate_unit`, `prompt_caching`) and background refresh when `MODEL_CACHE_TTL` expires, preserving hidden models
+- `tool_choice` support (`none`, `auto`, `required`/`any`, specific tool), Anthropic/OpenAI `is_error` tool status propagation to Kiro `status: "error"`, deterministic `conversationId` derivation, opt-in `KIRO_PROMPT_CACHING`, and configurable `KIRO_AGENT_MODE`
+- Event stream parsing for `invalidStateEvent` (surfaced as errors), `supplementaryWebLinks` (emitted as Responses `url_citation` annotations), and `references` (`codeReferenceEvent`)
+- Model-aware HTTP 400 fallback that retries and caches models rejecting `additionalModelRequestFields`
+- ACP backend parity: `agent_thought_chunk`, `usage_update` and `_kiro.dev/metadata`, tool call `rawInput`, vision image blocks, multi-turn history formatting, dynamic model discovery from `session/new`, and `session/set_config_option` with fallback to `/model`
 - OpenCode plugin `plugins/opencode-kiro-websearch` that makes OpenCode's `websearch` tool use that route
 - 32 MiB inbound request body limit (returning HTTP 413 when exceeded), enforced ahead of debug middleware
 

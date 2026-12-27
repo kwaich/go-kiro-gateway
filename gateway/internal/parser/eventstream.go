@@ -22,26 +22,48 @@ import (
 
 // Event type constants identify the kind of each parsed event.
 const (
-	EventContent      = "content"
-	EventReasoning    = "reasoning"
-	EventToolStart    = "tool_start"
-	EventToolInput    = "tool_input"
-	EventToolStop     = "tool_stop"
-	EventUsage        = "usage"
-	EventContextUsage = "context_usage"
-	EventRefusal      = "refusal"
+	EventContent       = "content"
+	EventReasoning     = "reasoning"
+	EventToolStart     = "tool_start"
+	EventToolInput     = "tool_input"
+	EventToolStop      = "tool_stop"
+	EventUsage         = "usage"
+	EventContextUsage  = "context_usage"
+	EventRefusal       = "refusal"
+	EventInvalidState  = "invalid_state"
+	EventWebLinks      = "web_links"
+	EventCodeReference = "code_reference"
 )
+
+// WebLink holds one supplementary web link / citation emitted by Kiro.
+type WebLink struct {
+	URL     string `json:"url"`
+	Title   string `json:"title,omitempty"`
+	Snippet string `json:"snippet,omitempty"`
+}
+
+// CodeReference holds one open-source reference match emitted by Kiro.
+type CodeReference struct {
+	Repository  string `json:"repository,omitempty"`
+	URL         string `json:"url,omitempty"`
+	LicenseName string `json:"licenseName,omitempty"`
+}
 
 // KiroStreamEvent represents a single parsed event from the Kiro API
 // event stream. The Type field indicates which other fields are
 // populated:
 //
 //   - EventContent: Content is set
+//   - EventReasoning: Content is set (reasoning delta text)
 //   - EventToolStart: ToolName and ToolUseID are set
 //   - EventToolInput: ToolInput is set (partial JSON fragment)
 //   - EventToolStop: no additional fields
 //   - EventUsage: Usage is set
 //   - EventContextUsage: ContextUsagePercentage is set
+//   - EventRefusal: StopReason, StopCategory, and StopExplanation are set
+//   - EventInvalidState: InvalidReason and InvalidMessage are set
+//   - EventWebLinks: WebLinks is set
+//   - EventCodeReference: CodeReferences is set
 type KiroStreamEvent struct {
 	Type                   string
 	Content                string
@@ -56,6 +78,14 @@ type KiroStreamEvent struct {
 	StopReason      string
 	StopCategory    string
 	StopExplanation string
+
+	// Set for EventInvalidState.
+	InvalidReason  string
+	InvalidMessage string
+
+	// Set for EventWebLinks / EventCodeReference.
+	WebLinks       []WebLink
+	CodeReferences []CodeReference
 }
 
 // UsageData holds credit consumption information from a usage event.
@@ -81,6 +111,10 @@ var knownPatterns = []eventPattern{
 	{[]byte(`{"usage":`), EventUsage},
 	{[]byte(`{"contextUsagePercentage":`), EventContextUsage},
 	{[]byte(`{"stopDetails":`), EventRefusal},
+	{[]byte(`{"invalidStateEvent":`), EventInvalidState},
+	{[]byte(`{"reason":`), EventInvalidState},
+	{[]byte(`{"supplementaryWebLinks":`), EventWebLinks},
+	{[]byte(`{"references":`), EventCodeReference},
 }
 
 // ParseEventStream parses raw bytes from a Kiro API response into a
@@ -275,8 +309,107 @@ func processRawEvent(raw map[string]json.RawMessage, eventType string) *KiroStre
 		return processContextUsageEvent(raw)
 	case EventRefusal:
 		return processRefusalEvent(raw)
+	case EventInvalidState:
+		return processInvalidStateEvent(raw)
+	case EventWebLinks:
+		return processWebLinksEvent(raw)
+	case EventCodeReference:
+		return processCodeReferenceEvent(raw)
 	default:
 		return nil
+	}
+}
+
+func isUpperReasonCode(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func processInvalidStateEvent(raw map[string]json.RawMessage) *KiroStreamEvent {
+	src := raw
+	if nested, ok := raw["invalidStateEvent"]; ok {
+		var inner map[string]json.RawMessage
+		if json.Unmarshal(nested, &inner) != nil {
+			return nil
+		}
+		src = inner
+	}
+	var reason, msg string
+	if v, ok := src["reason"]; ok {
+		_ = json.Unmarshal(v, &reason)
+	}
+	if v, ok := src["message"]; ok {
+		_ = json.Unmarshal(v, &msg)
+	}
+	if _, hasNested := raw["invalidStateEvent"]; !hasNested {
+		// Guard bare {"reason": ...} frames against false matches.
+		if msg == "" || !isUpperReasonCode(reason) {
+			return nil
+		}
+	}
+	if reason == "" && msg == "" {
+		return nil
+	}
+	return &KiroStreamEvent{
+		Type:           EventInvalidState,
+		InvalidReason:  reason,
+		InvalidMessage: msg,
+	}
+}
+
+func processWebLinksEvent(raw map[string]json.RawMessage) *KiroStreamEvent {
+	v, ok := raw["supplementaryWebLinks"]
+	if !ok {
+		return nil
+	}
+	var links []WebLink
+	if json.Unmarshal(v, &links) != nil || len(links) == 0 {
+		return nil
+	}
+	valid := make([]WebLink, 0, len(links))
+	for _, l := range links {
+		if l.URL != "" {
+			valid = append(valid, l)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	return &KiroStreamEvent{
+		Type:     EventWebLinks,
+		WebLinks: valid,
+	}
+}
+
+func processCodeReferenceEvent(raw map[string]json.RawMessage) *KiroStreamEvent {
+	v, ok := raw["references"]
+	if !ok {
+		return nil
+	}
+	var refs []CodeReference
+	if json.Unmarshal(v, &refs) != nil || len(refs) == 0 {
+		return nil
+	}
+	valid := make([]CodeReference, 0, len(refs))
+	for _, r := range refs {
+		if r.Repository != "" || r.LicenseName != "" || r.URL != "" {
+			valid = append(valid, r)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	return &KiroStreamEvent{
+		Type:           EventCodeReference,
+		CodeReferences: valid,
 	}
 }
 

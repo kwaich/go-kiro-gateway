@@ -24,15 +24,15 @@ import (
 // ---------------------------------------------------------------------------
 
 type mockAuthManager struct {
-	accessToken   string
-	refreshedTok  string
-	refreshCalls  int
-	refreshErr    error
-	authTyp       auth.AuthType
-	fingerprint   string
-	apiHost       string
-	qHost         string
-	profileARN    string
+	accessToken  string
+	refreshedTok string
+	refreshCalls int
+	refreshErr   error
+	authTyp      auth.AuthType
+	fingerprint  string
+	apiHost      string
+	qHost        string
+	profileARN   string
 }
 
 func (m *mockAuthManager) GetAccessToken(_ context.Context) (string, error) {
@@ -49,11 +49,11 @@ func (m *mockAuthManager) ForceRefresh(_ context.Context) error {
 	}
 	return nil
 }
-func (m *mockAuthManager) AuthType() auth.AuthType              { return m.authTyp }
-func (m *mockAuthManager) ProfileARN() string                   { return m.profileARN }
-func (m *mockAuthManager) Fingerprint() string                  { return m.fingerprint }
-func (m *mockAuthManager) APIHost() string                      { return m.apiHost }
-func (m *mockAuthManager) QHost() string                        { return m.qHost }
+func (m *mockAuthManager) AuthType() auth.AuthType { return m.authTyp }
+func (m *mockAuthManager) ProfileARN() string      { return m.profileARN }
+func (m *mockAuthManager) Fingerprint() string     { return m.fingerprint }
+func (m *mockAuthManager) APIHost() string         { return m.apiHost }
+func (m *mockAuthManager) QHost() string           { return m.qHost }
 
 // Compile-time interface check.
 var _ auth.AuthManager = (*mockAuthManager)(nil)
@@ -243,7 +243,19 @@ func TestLoadModelsAtStartup_APISuccess(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"models": [
-				{"modelId": "claude-sonnet-4.5", "maxInputTokens": 200000},
+				{
+					"modelId": "claude-sonnet-4.5",
+					"modelName": "Claude Sonnet 4.5",
+					"description": "Balanced model",
+					"rateMultiplier": 1.3,
+					"rateUnit": "Credit",
+					"promptCaching": {
+						"supportsPromptCaching": true,
+						"minimumTokensPerCacheCheckpoint": 4096,
+						"maximumCacheCheckpointsPerRequest": 4
+					},
+					"maxInputTokens": 200000
+				},
 				{"modelId": "claude-haiku-4.5", "maxInputTokens": 200000}
 			]
 		}`))
@@ -268,6 +280,16 @@ func TestLoadModelsAtStartup_APISuccess(t *testing.T) {
 	}
 	if !modelCache.IsValidModel("claude-haiku-4.5") {
 		t.Error("expected 'claude-haiku-4.5' in cache")
+	}
+	sonnet := modelCache.Get("claude-sonnet-4.5")
+	if sonnet == nil || sonnet.ModelName != "Claude Sonnet 4.5" || sonnet.DisplayName != "Claude Sonnet 4.5" {
+		t.Fatalf("unexpected sonnet metadata: %+v", sonnet)
+	}
+	if sonnet.Description != "Balanced model" || sonnet.RateUnit != "Credit" || sonnet.RateMultiplier == nil || *sonnet.RateMultiplier != 1.3 {
+		t.Fatalf("unexpected sonnet billing metadata: %+v", sonnet)
+	}
+	if sonnet.PromptCaching == nil || !sonnet.PromptCaching.SupportsPromptCaching || sonnet.PromptCaching.MaximumCacheCheckpointsPerRequest != 4 {
+		t.Fatalf("unexpected sonnet prompt caching metadata: %+v", sonnet.PromptCaching)
 	}
 }
 

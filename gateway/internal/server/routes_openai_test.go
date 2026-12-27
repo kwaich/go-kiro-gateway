@@ -214,6 +214,115 @@ func TestListModels_IncludesTokenLimitsAndCapabilities(t *testing.T) {
 	}
 }
 
+func TestListModels_ExtendedMetadataAndStaleRefresh(t *testing.T) {
+	cfg := &config.Config{
+		Host:        "127.0.0.1",
+		ProxyAPIKey: "test-key",
+		DebugMode:   "off",
+	}
+	rate := 1.3
+	modelCache := cache.New(10 * time.Millisecond)
+	modelCache.Update([]models.ModelInfo{
+		{
+			ModelID:        "claude-sonnet-5.5",
+			ModelName:      "Claude Sonnet 5.5",
+			Description:    "Balanced reasoning model",
+			RateMultiplier: &rate,
+			RateUnit:       "Credit",
+			PromptCaching: &models.PromptCachingInfo{
+				SupportsPromptCaching:             true,
+				MinimumTokensPerCacheCheckpoint:   4096,
+				MaximumCacheCheckpointsPerRequest: 4,
+			},
+			MaxInputTokens:  1000000,
+			MaxOutputTokens: 64000,
+			DisplayName:     "Claude Sonnet 5.5",
+		},
+	})
+	modelResolver := resolver.New(modelCache, resolver.Config{})
+	srv := server.New(cfg, &mockAuthManager{}, modelCache, modelResolver, &mockStreamingClient{}, debug.NewDebugLogger("off", ""), truncation.NewState())
+
+	// Make the cache stale and ensure concurrent requests trigger only one refresh.
+	time.Sleep(20 * time.Millisecond)
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	done := make(chan struct{})
+	srv.SetModelRefresher(func(_ context.Context) ([]models.ModelInfo, error) {
+		started <- struct{}{}
+		<-release
+		defer close(done)
+		return []models.ModelInfo{
+			{ModelID: "refreshed-model", ModelName: "Refreshed", MaxInputTokens: 200000, DisplayName: "Refreshed"},
+		}, nil
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer test-key")
+	rr := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	var body struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	m := body.Data[0]
+	if m["display_name"] != "Claude Sonnet 5.5" {
+		t.Errorf("display_name = %v, want Claude Sonnet 5.5", m["display_name"])
+	}
+	if m["description"] != "Balanced reasoning model" {
+		t.Errorf("description = %v", m["description"])
+	}
+	if m["rate_multiplier"] != 1.3 {
+		t.Errorf("rate_multiplier = %v, want 1.3", m["rate_multiplier"])
+	}
+	if m["rate_unit"] != "Credit" {
+		t.Errorf("rate_unit = %v, want Credit", m["rate_unit"])
+	}
+	pc, ok := m["prompt_caching"].(map[string]any)
+	if !ok || pc["supportsPromptCaching"] != true {
+		t.Errorf("prompt_caching = %v", m["prompt_caching"])
+	}
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("expected background model refresh to start")
+	}
+
+	// Second request while first refresh is in flight must not start a duplicate refresh.
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req2.Header.Set("Authorization", "Bearer test-key")
+	rr2 := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rr2, req2)
+	select {
+	case <-started:
+		t.Fatal("duplicate background refresh started concurrently")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("background model refresh did not finish")
+	}
+	// Give the goroutine a brief moment to run Update after closing done.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if modelCache.IsValidModel("refreshed-model") {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("expected refreshed-model in cache after background refresh")
+}
+
 func TestListModels_InvalidAuth(t *testing.T) {
 	srv := newTestServerWithClient(t, &mockStreamingClient{})
 

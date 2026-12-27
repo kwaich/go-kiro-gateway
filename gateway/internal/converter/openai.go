@@ -26,6 +26,7 @@ import (
 type ConvertOpenAIResult struct {
 	Messages     []UnifiedMessage
 	Tools        []UnifiedTool
+	ToolChoice   ToolChoice
 	SystemPrompt string
 
 	// ReasoningEffort is the client-requested native effort level, passed
@@ -54,6 +55,7 @@ func ConvertOpenAIRequest(req models.ChatCompletionRequest, cfg *config.Config) 
 	return &ConvertOpenAIResult{
 		Messages:        unifiedMessages,
 		Tools:           unifiedTools,
+		ToolChoice:      ParseToolChoice(req.ToolChoice),
 		SystemPrompt:    systemPrompt,
 		ReasoningEffort: req.ReasoningEffort,
 	}, nil
@@ -251,11 +253,15 @@ func extractToolResultsFromOpenAIContent(content any) []map[string]any {
 		if contentText == "" {
 			contentText = "(empty result)"
 		}
-		results = append(results, map[string]any{
+		tr := map[string]any{
 			"type":        "tool_result",
 			"tool_use_id": stringVal(block, "tool_use_id"),
 			"content":     contentText,
-		})
+		}
+		if isErr, _ := block["is_error"].(bool); isErr {
+			tr["is_error"] = true
+		}
+		results = append(results, tr)
 	}
 	return results
 }

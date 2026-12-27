@@ -22,12 +22,13 @@ type ResponsesRequest struct {
 	Input              any              `json:"input"`                  // string or []InputItem
 	Instructions       string           `json:"instructions,omitempty"` // system prompt
 	Tools              []ResponsesTool  `json:"tools,omitempty"`
+	ToolChoice         any              `json:"tool_choice,omitempty"`
 	Stream             bool             `json:"stream,omitempty"`
 	MaxOutputTokens    *int             `json:"max_output_tokens,omitempty"`
 	Temperature        *float64         `json:"temperature,omitempty"`
 	TopP               *float64         `json:"top_p,omitempty"`
 	Reasoning          *ReasoningConfig `json:"reasoning,omitempty"`
-	PreviousResponseID string           `json:"previous_response_id,omitempty"` // ignored by gateway (stateless)
+	PreviousResponseID string           `json:"previous_response_id,omitempty"` // used to derive conversationId
 	Metadata           map[string]any   `json:"metadata,omitempty"`
 }
 
@@ -86,7 +87,7 @@ type ImageURLBlock struct {
 // at the top level or recursively inside an input item of type
 // "additional_tools" using namespace, function, and custom tool types.
 type ResponsesTool struct {
-	Type        string          `json:"type"` // "function", "custom", or "namespace"
+	Type        string          `json:"type"` // "function", "custom", "namespace", or "web_search*"
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  map[string]any  `json:"parameters,omitempty"`
@@ -96,10 +97,9 @@ type ResponsesTool struct {
 }
 
 // ReasoningConfig controls the model's internal reasoning behaviour.
-// The gateway accepts this field but does not forward it to Kiro — thinking
-// is controlled by FAKE_REASONING settings instead.
+// Effort is forwarded to Kiro via output_config.effort.
 type ReasoningConfig struct {
-	Effort  string `json:"effort,omitempty"`  // "low", "medium", "high"
+	Effort  string `json:"effort,omitempty"`  // "low", "medium", "high", "xhigh", "max"
 	Summary string `json:"summary,omitempty"` // "auto", "concise", "detailed"
 }
 
@@ -121,10 +121,10 @@ type ResponsesResponse struct {
 
 // OutputItem is a single item in the Responses API `output` array.
 //
-// Type is one of: "message", "function_call", "reasoning".
+// Type is one of: "message", "function_call", "custom_tool_call", "reasoning".
 // Only the relevant fields are populated for each type.
 type OutputItem struct {
-	Type string `json:"type"` // "message", "function_call", "reasoning"
+	Type string `json:"type"` // "message", "function_call", "custom_tool_call", "reasoning"
 	ID   string `json:"id"`
 
 	// message fields

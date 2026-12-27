@@ -24,9 +24,11 @@ import (
 // ConvertAnthropicResult bundles the unified messages, tools, and system
 // prompt produced by converting an AnthropicMessagesRequest.
 type ConvertAnthropicResult struct {
-	Messages     []UnifiedMessage
-	Tools        []UnifiedTool
-	SystemPrompt string
+	Messages           []UnifiedMessage
+	Tools              []UnifiedTool
+	ToolChoice         ToolChoice
+	SystemPrompt       string
+	HasServerWebSearch bool
 }
 
 // ---------------------------------------------------------------------------
@@ -47,12 +49,14 @@ type ConvertAnthropicResult struct {
 func ConvertAnthropicRequest(req models.AnthropicMessagesRequest, cfg *config.Config) (*ConvertAnthropicResult, error) {
 	systemPrompt := extractSystemPrompt(req.System)
 	unifiedMessages := convertAnthropicMessages(req.Messages)
-	unifiedTools := convertAnthropicTools(req.Tools)
+	unifiedTools, hasWebSearch := convertAnthropicTools(req.Tools)
 
 	return &ConvertAnthropicResult{
-		Messages:     unifiedMessages,
-		Tools:        unifiedTools,
-		SystemPrompt: systemPrompt,
+		Messages:           unifiedMessages,
+		Tools:              unifiedTools,
+		ToolChoice:         ParseToolChoice(req.ToolChoice),
+		SystemPrompt:       systemPrompt,
+		HasServerWebSearch: hasWebSearch,
 	}, nil
 }
 
@@ -311,11 +315,15 @@ func extractToolResultsFromAnthropicContent(content any) []map[string]any {
 			contentText = "(empty result)"
 		}
 
-		results = append(results, map[string]any{
+		tr := map[string]any{
 			"type":        "tool_result",
 			"tool_use_id": toolUseID,
 			"content":     contentText,
-		})
+		}
+		if isErr, _ := block["is_error"].(bool); isErr {
+			tr["is_error"] = true
+		}
+		results = append(results, tr)
 	}
 
 	return results
@@ -388,13 +396,18 @@ func extractImagesFromToolResults(content any) []UnifiedImage {
 // convertAnthropicTools converts Anthropic tool definitions to the unified
 // UnifiedTool format. Anthropic tools use input_schema instead of
 // parameters.
-func convertAnthropicTools(tools []models.AnthropicTool) []UnifiedTool {
+func convertAnthropicTools(tools []models.AnthropicTool) ([]UnifiedTool, bool) {
 	if len(tools) == 0 {
-		return nil
+		return nil, false
 	}
 
 	var out []UnifiedTool
+	hasServerWebSearch := false
 	for _, t := range tools {
+		if strings.HasPrefix(t.Type, "web_search") {
+			hasServerWebSearch = true
+			continue
+		}
 		schema := t.InputSchema
 		if schema == nil {
 			schema = map[string]any{}
@@ -407,9 +420,9 @@ func convertAnthropicTools(tools []models.AnthropicTool) []UnifiedTool {
 	}
 
 	if len(out) == 0 {
-		return nil
+		return nil, hasServerWebSearch
 	}
-	return out
+	return out, hasServerWebSearch
 }
 
 // ---------------------------------------------------------------------------

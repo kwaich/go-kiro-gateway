@@ -47,7 +47,7 @@ type OutputConfig struct {
 // When Type is "enabled", BudgetTokens specifies the maximum tokens for
 // internal reasoning. When Type is "disabled", extended thinking is off.
 type ThinkingConfig struct {
-	Type         string `json:"type"`                    // "enabled" | "disabled"
+	Type         string `json:"type"`                    // "enabled" | "adaptive" | "disabled"
 	BudgetTokens int    `json:"budget_tokens,omitempty"` // required when type is "enabled"
 }
 
@@ -68,9 +68,11 @@ type AnthropicMessage struct {
 // Description is optional but recommended by the Anthropic API for
 // better tool selection by the model.
 type AnthropicTool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description,omitempty"`
-	InputSchema map[string]any `json:"input_schema"`
+	Type         string         `json:"type,omitempty"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description,omitempty"`
+	InputSchema  map[string]any `json:"input_schema"`
+	CacheControl map[string]any `json:"cache_control,omitempty"`
 }
 
 // AnthropicMessagesResponse is the full non-streaming response from the

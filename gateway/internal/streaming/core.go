@@ -43,6 +43,8 @@ const (
 	EventTypeToolCallStop  = "tool_call_stop"
 	EventTypeToolCall      = "tool_call"
 	EventTypeUsage         = "usage"
+	EventTypeWebLinks      = "web_links"
+	EventTypeCodeReference = "code_reference"
 	EventTypeDone          = "done"
 	EventTypeError         = "error"
 )
@@ -98,6 +100,12 @@ type KiroEvent struct {
 
 	// Usage holds credit consumption data (Type == EventTypeUsage).
 	Usage *UsageInfo
+
+	// WebLinks holds supplementary web link citations (Type == EventTypeWebLinks).
+	WebLinks []parser.WebLink
+
+	// CodeReferences holds open-source reference matches (Type == EventTypeCodeReference).
+	CodeReferences []parser.CodeReference
 
 	// ContextUsagePercentage carries the context usage percentage from
 	// Kiro API (Type == EventTypeContent with this field > 0, or a
@@ -556,6 +564,38 @@ func parseKiroStreamInternal(ctx context.Context, r io.Reader, opts StreamOption
 					if !send(ctx, ch, KiroEvent{
 						Type:                   EventTypeContent,
 						ContextUsagePercentage: evt.ContextUsagePercentage,
+					}) {
+						return
+					}
+
+				case parser.EventInvalidState:
+					reason := evt.InvalidReason
+					if reason == "" {
+						reason = "INVALID_STATE"
+					}
+					msg := evt.InvalidMessage
+					if msg == "" {
+						msg = "upstream reported an invalid conversation state"
+					}
+					send(ctx, ch, KiroEvent{
+						Type:  EventTypeError,
+						Error: fmt.Errorf("Kiro invalid state (%s): %s", reason, msg),
+					})
+					return
+
+				case parser.EventWebLinks:
+					if !send(ctx, ch, KiroEvent{
+						Type:     EventTypeWebLinks,
+						WebLinks: evt.WebLinks,
+					}) {
+						return
+					}
+
+				case parser.EventCodeReference:
+					log.Info().Int("count", len(evt.CodeReferences)).Msg("Kiro code reference event received")
+					if !send(ctx, ch, KiroEvent{
+						Type:           EventTypeCodeReference,
+						CodeReferences: evt.CodeReferences,
 					}) {
 						return
 					}

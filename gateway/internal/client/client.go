@@ -312,13 +312,24 @@ func isLocalhost(host string) bool {
 // Headers
 // ---------------------------------------------------------------------------
 
-var kiroIDEVersion = "1.7.25"
+var (
+	kiroIDEVersion = "1.7.25"
+	kiroAgentMode  = "vibe"
+)
 
 // SetKiroIDEVersion overrides the Kiro IDE version advertised in request headers.
 // Empty values preserve the built-in default.
 func SetKiroIDEVersion(version string) {
 	if version != "" {
 		kiroIDEVersion = version
+	}
+}
+
+// SetKiroAgentMode overrides the x-amzn-kiro-agent-mode header value.
+// Empty values preserve the built-in default.
+func SetKiroAgentMode(mode string) {
+	if mode != "" {
+		kiroAgentMode = mode
 	}
 }
 
@@ -337,7 +348,7 @@ func SetKiroHeaders(req *http.Request, token, fingerprint, profileARN string) {
 	req.Header.Set("x-amz-user-agent",
 		fmt.Sprintf("aws-sdk-js/1.0.34 KiroIDE-%s-%s", kiroIDEVersion, fingerprint))
 	req.Header.Set("x-amzn-codewhisperer-optout", "true")
-	req.Header.Set("x-amzn-kiro-agent-mode", "vibe")
+	req.Header.Set("x-amzn-kiro-agent-mode", kiroAgentMode)
 	req.Header.Set("amz-sdk-invocation-id", generateUUID())
 	req.Header.Set("amz-sdk-request", "attempt=1; max=3")
 	if profileARN != "" {

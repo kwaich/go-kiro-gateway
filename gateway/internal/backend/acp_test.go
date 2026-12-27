@@ -78,22 +78,63 @@ func fakeKiroCLIMain() {
 		case "session/new":
 			sessionCounter++
 			logf("session/new")
-			respond(os.Stdout, msg.ID, map[string]any{
+			res := map[string]any{
 				"sessionId": fmt.Sprintf("test-session-%d", sessionCounter),
-			})
+			}
+			if mode == "config_options" || mode == "config_opt_fallback" {
+				res["configOptions"] = []map[string]any{
+					{
+						"id":   "model",
+						"name": "Model",
+						"options": []map[string]any{
+							{"value": "claude-sonnet-5.5", "name": "Claude Sonnet 5.5"},
+							{"value": "claude-haiku-5.5", "name": "Claude Haiku 5.5"},
+						},
+					},
+					{
+						"id":   "effort",
+						"name": "Effort",
+						"options": []map[string]any{
+							{"value": "low"}, {"value": "medium"}, {"value": "high"},
+						},
+					},
+				}
+			}
+			respond(os.Stdout, msg.ID, res)
+
+		case "session/set_config_option":
+			var params struct {
+				SessionID string `json:"sessionId"`
+				ConfigID  string `json:"configId"`
+				Value     string `json:"value"`
+			}
+			_ = json.Unmarshal(msg.Params, &params)
+			logf(fmt.Sprintf("set_config:%s=%s", params.ConfigID, params.Value))
+			if mode == "config_opt_fallback" && params.ConfigID == "model" {
+				respondError(os.Stdout, msg.ID, -32601, "method not found")
+				continue
+			}
+			respond(os.Stdout, msg.ID, map[string]any{})
 
 		case "session/prompt":
-			// Parse sessionId and the first prompt block's text.
+			// Parse sessionId and prompt blocks.
 			var params struct {
 				SessionID string `json:"sessionId"`
 				Prompt    []struct {
-					Text string `json:"text"`
+					Type     string `json:"type"`
+					Text     string `json:"text"`
+					MimeType string `json:"mimeType"`
 				} `json:"prompt"`
 			}
 			_ = json.Unmarshal(msg.Params, &params)
 			promptText := ""
 			if len(params.Prompt) > 0 {
 				promptText = params.Prompt[0].Text
+			}
+			for _, b := range params.Prompt {
+				if b.Type == "image" {
+					logf("image:" + b.MimeType)
+				}
 			}
 			logf("prompt:" + promptText)
 
@@ -127,6 +168,53 @@ func fakeKiroCLIMain() {
 
 			if mode == "prompt_error" {
 				respondError(os.Stdout, msg.ID, -32000, "internal error")
+				continue
+			}
+
+			if mode == "tool_call_raw_input" {
+				sendNotification(os.Stdout, params.SessionID, ToolCallNotification{
+					SessionUpdate: "tool_call",
+					ToolCallID:    "call_raw",
+					Name:          "read_file",
+					Title:         "Reading file",
+					Status:        "pending",
+				})
+				sendNotification(os.Stdout, params.SessionID, ToolCallUpdate{
+					SessionUpdate: "tool_call_update",
+					ToolCallID:    "call_raw",
+					Status:        "in_progress",
+					RawInput:      json.RawMessage(`{"path":"/tmp/a.txt"}`),
+				})
+				respond(os.Stdout, msg.ID, PromptResponse{StopReason: "end_turn"})
+				continue
+			}
+
+			if mode == "thought_and_usage" {
+				sendNotification(os.Stdout, params.SessionID, AgentThoughtChunk{
+					SessionUpdate: "agent_thought_chunk",
+					Content:       ContentBlock{Type: "text", Text: "thinking step"},
+				})
+				sendNotification(os.Stdout, params.SessionID, UsageUpdate{
+					SessionUpdate:          "usage_update",
+					Credits:                0.75,
+					ContextUsagePercentage: 0.42,
+				})
+				metaParams, _ := json.Marshal(map[string]any{
+					"sessionId":              params.SessionID,
+					"contextUsagePercentage": 0.5,
+					"meterings":              []map[string]any{{"usage": 1.25}},
+				})
+				metaMsg, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "_kiro.dev/metadata",
+					"params":  json.RawMessage(metaParams),
+				})
+				_, _ = os.Stdout.Write(append(metaMsg, '\n'))
+				sendNotification(os.Stdout, params.SessionID, AgentMessageChunk{
+					SessionUpdate: "agent_message_chunk",
+					Content:       ContentBlock{Type: "text", Text: "answer"},
+				})
+				respond(os.Stdout, msg.ID, PromptResponse{StopReason: "end_turn"})
 				continue
 			}
 

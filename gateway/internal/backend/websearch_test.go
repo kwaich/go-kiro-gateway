@@ -82,3 +82,42 @@ func TestWebSearch_EmptyResultsIsNotAnError(t *testing.T) {
 		t.Fatalf("got %+v, %v; want no results and no error", got, err)
 	}
 }
+
+func TestListMCPTools_ReturnsTools(t *testing.T) {
+	client := &searchClient{
+		status: 200,
+		body:   `{"jsonrpc":"2.0","id":"1","result":{"tools":[{"name":"web_search","description":"Search"}]}}`,
+	}
+	got, err := NewHTTPBackend(client).ListMCPTools(context.Background(), "https://q.test", "arn:test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.payload["method"] != "tools/list" {
+		t.Errorf("method = %v, want tools/list", client.payload["method"])
+	}
+	if len(got) != 1 || got[0].Name != "web_search" {
+		t.Fatalf("unexpected tools: %+v", got)
+	}
+}
+
+func TestCallMCPTool_InvokesNamedTool(t *testing.T) {
+	client := &searchClient{
+		status: 200,
+		body:   `{"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"tool output"}],"isError":false}}`,
+	}
+	got, err := NewHTTPBackend(client).CallMCPTool(context.Background(), "https://q.test", "", "custom_tool", map[string]any{"q": "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "tool output" {
+		t.Fatalf("output = %q, want %q", got, "tool output")
+	}
+	params := client.payload["params"].(map[string]any)
+	if params["name"] != "custom_tool" {
+		t.Errorf("tool = %v, want custom_tool", params["name"])
+	}
+	args := params["arguments"].(map[string]any)
+	if args["q"] != "hello" {
+		t.Errorf("unexpected args: %+v", args)
+	}
+}

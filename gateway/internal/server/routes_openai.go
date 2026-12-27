@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 
 	backendpkg "github.com/chasedputnam/go-kiro-gateway/gateway/internal/backend"
@@ -36,6 +35,25 @@ import (
 func (s *Server) handleListModels(w http.ResponseWriter, _ *http.Request) {
 	log.Info().Msg("Request to /v1/models")
 
+	if refresher := s.getModelRefresher(); refresher != nil && s.cache.IsStale() {
+		if s.refreshingModels.CompareAndSwap(false, true) {
+			go func() {
+				defer s.refreshingModels.Store(false)
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				fresh, err := refresher(ctx)
+				if err != nil {
+					log.Warn().Err(err).Msg("Background model cache refresh failed")
+					return
+				}
+				if len(fresh) > 0 {
+					s.cache.Update(fresh)
+					log.Info().Int("count", len(fresh)).Msg("Refreshed model cache")
+				}
+			}()
+		}
+	}
+
 	modelIDs := s.resolver.GetAvailableModels()
 
 	data := make([]map[string]any, 0, len(modelIDs))
@@ -52,6 +70,21 @@ func (s *Server) handleListModels(w http.ResponseWriter, _ *http.Request) {
 			info = s.cache.Get(s.resolver.Resolve(id).InternalID)
 		}
 		if info != nil {
+			if info.ModelName != "" {
+				entry["display_name"] = info.ModelName
+			}
+			if info.Description != "" {
+				entry["description"] = info.Description
+			}
+			if info.RateMultiplier != nil {
+				entry["rate_multiplier"] = *info.RateMultiplier
+			}
+			if info.RateUnit != "" {
+				entry["rate_unit"] = info.RateUnit
+			}
+			if info.PromptCaching != nil {
+				entry["prompt_caching"] = info.PromptCaching
+			}
 			if info.MaxInputTokens > 0 {
 				entry["context_window"] = info.MaxInputTokens
 			}
@@ -145,15 +178,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		req.Messages = s.applyOpenAITruncationRecovery(req.Messages)
 	}
 
-	// Generate conversation ID.
-	conversationID := uuid.New().String()
-
-	// Determine profile ARN.
-	profileARN := ""
-	//if s.auth.AuthType() == auth.AuthTypeKiroDesktop {
-	profileARN = s.auth.ProfileARN()
-	//}
-
 	// Convert to unified format, then build Kiro payload.
 	converted, err := converter.ConvertOpenAIRequest(req, s.config)
 	if err != nil {
@@ -164,6 +188,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.debugLogger.FlushOnError(http.StatusBadRequest, err.Error())
 		return
 	}
+
+	// Derive a stable conversation ID for multi-turn continuity / caching.
+	conversationID := deriveConversationID(r.Header.Get("X-Kiro-Conversation-Id"), converted.SystemPrompt, converted.Messages)
+
+	// Determine profile ARN.
+	profileARN := s.auth.ProfileARN()
 
 	// Fast-fail tool-name limit validation before tokenizing and building the
 	// actual — possibly history-trimmed — payload inside completeWithSizeRecovery.
@@ -204,6 +234,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		Messages:       converted.Messages,
 		SystemPrompt:   converted.SystemPrompt,
 		Tools:          converted.Tools,
+		ToolChoice:     converted.ToolChoice,
 		ModelID:        modelID,
 		ConversationID: conversationID,
 		ProfileARN:     profileARN,

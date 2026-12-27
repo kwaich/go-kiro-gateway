@@ -51,6 +51,34 @@ type UnifiedTool struct {
 	Kind string
 }
 
+// ServerWebSearchToolKind marks a synthetic tool injected to back built-in
+// Anthropic/Responses web search tool types with Kiro's MCP web_search.
+const ServerWebSearchToolKind = "kiro_web_search"
+
+// NewServerWebSearchTool builds a synthetic tool definition whose name does
+// not collide with any client-provided tool name.
+func NewServerWebSearchTool(existingNames map[string]bool) UnifiedTool {
+	name := "kiro_web_search"
+	if existingNames[name] {
+		name = "__kiro_web_search"
+	}
+	return UnifiedTool{
+		Name:        name,
+		Description: "Search the web for current information using Kiro web search.",
+		Kind:        ServerWebSearchToolKind,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query": map[string]any{
+					"type":        "string",
+					"description": "Search query (up to 200 characters).",
+				},
+			},
+			"required": []string{"query"},
+		},
+	}
+}
+
 // KiroPayloadResult is returned by BuildKiroPayload. Payload is the
 // map[string]any ready for JSON marshalling; ToolDocumentation contains any
 // long tool descriptions that were moved to the system prompt.
@@ -59,19 +87,68 @@ type KiroPayloadResult struct {
 	ToolDocumentation string
 }
 
+// ToolChoice represents normalized tool-selection intent from OpenAI,
+// Anthropic, or Responses requests.
+type ToolChoice struct {
+	Mode string // "" | "auto" | "none" | "required" | "tool"
+	Name string
+}
+
+// ParseToolChoice normalizes OpenAI, Anthropic, and Responses tool_choice shapes.
+func ParseToolChoice(raw any) ToolChoice {
+	switch v := raw.(type) {
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "none":
+			return ToolChoice{Mode: "none"}
+		case "auto":
+			return ToolChoice{Mode: "auto"}
+		case "required", "any":
+			return ToolChoice{Mode: "required"}
+		}
+	case map[string]any:
+		t := strings.ToLower(strings.TrimSpace(stringVal(v, "type")))
+		switch t {
+		case "none":
+			return ToolChoice{Mode: "none"}
+		case "auto":
+			return ToolChoice{Mode: "auto"}
+		case "any", "required":
+			return ToolChoice{Mode: "required"}
+		case "tool":
+			if name := strings.TrimSpace(stringVal(v, "name")); name != "" {
+				return ToolChoice{Mode: "tool", Name: name}
+			}
+		case "function":
+			if fn, ok := v["function"].(map[string]any); ok {
+				if name := strings.TrimSpace(stringVal(fn, "name")); name != "" {
+					return ToolChoice{Mode: "tool", Name: name}
+				}
+			}
+			if name := strings.TrimSpace(stringVal(v, "name")); name != "" {
+				return ToolChoice{Mode: "tool", Name: name}
+			}
+		}
+	}
+	return ToolChoice{}
+}
+
 // BuildKiroPayloadOptions bundles the parameters for BuildKiroPayload so
 // callers do not need to pass a long positional argument list.
 type BuildKiroPayloadOptions struct {
-	Messages       []UnifiedMessage
-	SystemPrompt   string
-	ModelID        string
-	Tools          []UnifiedTool
-	ConversationID string
-	ProfileARN     string
-	InjectThinking bool
-	Thinking       *ThinkingConfig // Native extended thinking configuration
-	Effort         string          // Native effort level (low|medium|high|xhigh|max)
-	Cfg            *config.Config
+	Messages                 []UnifiedMessage
+	SystemPrompt             string
+	ModelID                  string
+	Tools                    []UnifiedTool
+	ToolChoice               ToolChoice
+	ConversationID           string
+	ProfileARN               string
+	InjectThinking           bool
+	Thinking                 *ThinkingConfig // Native extended thinking configuration
+	Effort                   string          // Native effort level (low|medium|high|xhigh|max)
+	SuppressAdditionalFields bool            // Omit additionalModelRequestFields (older-model fallback)
+	EnablePromptCaching      bool            // Opt-in cachePoint marker in userInputMessageContext
+	Cfg                      *config.Config
 }
 
 // ThinkingConfig represents the extended thinking configuration passed through
@@ -106,8 +183,30 @@ func BuildKiroPayload(opts BuildKiroPayloadOptions) (*KiroPayloadResult, error) 
 	messages := opts.Messages
 	cfg := opts.Cfg
 
+	// 0. Apply tool_choice filtering / guidance.
+	effectiveTools := opts.Tools
+	toolChoiceInstruction := ""
+	switch opts.ToolChoice.Mode {
+	case "none":
+		effectiveTools = nil
+	case "tool":
+		if opts.ToolChoice.Name != "" {
+			for _, t := range opts.Tools {
+				if t.Name == opts.ToolChoice.Name {
+					effectiveTools = []UnifiedTool{t}
+					break
+				}
+			}
+			toolChoiceInstruction = fmt.Sprintf("\n\n[Tool Choice] You must call the tool %q to answer this request.", opts.ToolChoice.Name)
+		}
+	case "required":
+		if len(effectiveTools) > 0 {
+			toolChoiceInstruction = "\n\n[Tool Choice] You must call at least one of the provided tools to answer this request."
+		}
+	}
+
 	// 1. Process tools with long descriptions.
-	processedTools, toolDocumentation := processToolsWithLongDescriptions(opts.Tools, cfg.ToolDescriptionMaxLength)
+	processedTools, toolDocumentation := processToolsWithLongDescriptions(effectiveTools, cfg.ToolDescriptionMaxLength)
 
 	// 2. Validate tool names.
 	if err := validateToolNames(processedTools); err != nil {
@@ -121,6 +220,13 @@ func BuildKiroPayload(opts BuildKiroPayloadOptions) (*KiroPayloadResult, error) 
 			fullSystemPrompt += toolDocumentation
 		} else {
 			fullSystemPrompt = strings.TrimSpace(toolDocumentation)
+		}
+	}
+	if toolChoiceInstruction != "" {
+		if fullSystemPrompt != "" {
+			fullSystemPrompt += toolChoiceInstruction
+		} else {
+			fullSystemPrompt = strings.TrimSpace(toolChoiceInstruction)
 		}
 	}
 	if thinkingAddition := getThinkingSystemPromptAddition(cfg); thinkingAddition != "" {
@@ -143,7 +249,7 @@ func BuildKiroPayload(opts BuildKiroPayloadOptions) (*KiroPayloadResult, error) 
 	if maxToolResultLen <= 0 {
 		maxToolResultLen = 150000
 	}
-	if len(opts.Tools) == 0 {
+	if len(effectiveTools) == 0 {
 		stripped, had := stripAllToolContent(messages, maxToolResultLen)
 		messages = stripped
 		_ = had
@@ -239,6 +345,10 @@ func BuildKiroPayload(opts BuildKiroPayloadOptions) (*KiroPayloadResult, error) 
 		}
 	}
 
+	if opts.EnablePromptCaching && cfg != nil && cfg.PromptCaching && (len(kiroTools) > 0 || len(history) > 0) {
+		userInputCtx["cachePoint"] = map[string]any{"type": "default"}
+	}
+
 	// 11. Inject thinking tags.
 	if opts.InjectThinking && currentMsg.Role == "user" {
 		currentContent = injectThinkingTags(currentContent, cfg)
@@ -292,6 +402,9 @@ func BuildKiroPayload(opts BuildKiroPayloadOptions) (*KiroPayloadResult, error) 
 // thinking.type (adaptive|between_tools) and output_config.effort are allowed
 // there; anything inside conversationState is ignored upstream.
 func buildAdditionalModelRequestFields(opts BuildKiroPayloadOptions) map[string]any {
+	if opts.SuppressAdditionalFields {
+		return nil
+	}
 	fields := map[string]any{}
 	if opts.Thinking != nil && (opts.Thinking.Type == "enabled" || opts.Thinking.Type == "adaptive") {
 		fields["thinking"] = adaptiveThinking()
@@ -322,7 +435,9 @@ func adaptiveThinking() map[string]any {
 
 // ---------------------------------------------------------------------------
 // JSON schema sanitisation
-// ---------------------------------------------------------------------------// SanitizeJSONSchema recursively removes fields that the Kiro API rejects:
+// ---------------------------------------------------------------------------
+
+// SanitizeJSONSchema recursively removes fields that the Kiro API rejects:
 //   - empty "required" arrays
 //   - "additionalProperties" at any level
 //
@@ -575,9 +690,13 @@ func convertToolResultsToKiroFormat(results []map[string]any, maxLen int) []map[
 					"Re-read or re-request the resource if you need the full content.", maxLen)
 		}
 
+		status := "success"
+		if isErr, _ := tr["is_error"].(bool); isErr {
+			status = "error"
+		}
 		out = append(out, map[string]any{
 			"content":   []map[string]any{{"text": contentText}},
-			"status":    "success",
+			"status":    status,
 			"toolUseId": stringVal(tr, "tool_use_id"),
 		})
 	}

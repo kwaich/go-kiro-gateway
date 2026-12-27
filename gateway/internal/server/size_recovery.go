@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/rs/zerolog/log"
@@ -45,6 +46,7 @@ type sizeRecoveryParams struct {
 	Messages       []converter.UnifiedMessage
 	SystemPrompt   string
 	Tools          []converter.UnifiedTool
+	ToolChoice     converter.ToolChoice
 	ModelID        string
 	ConversationID string
 	ProfileARN     string
@@ -109,10 +111,28 @@ func isContentLengthError(err error) bool {
 	return gwerrors.EnhanceKiroError(body).Reason == contentLengthReason
 }
 
+func isAdditionalFieldsUnsupportedError(err error) bool {
+	var httpErr *backendpkg.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(httpErr.Body)
+	return strings.Contains(lower, "additionalmodelrequestfields") && strings.Contains(lower, "not supported")
+}
+
+func isCachePointUnsupportedError(err error) bool {
+	var httpErr *backendpkg.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	return strings.Contains(strings.ToLower(httpErr.Body), "cachepoint")
+}
+
 // completeWithSizeRecovery builds the Kiro payload within an input-token
-// budget, sends it, and — on a content-length rejection — shrinks the budget
-// and retries. It returns the backend event channel and the estimated input
-// tokens for the payload that was ultimately sent.
+// budget, sends it, retries without additionalModelRequestFields or cachePoint
+// when a model rejects them with HTTP 400, and shrinks the budget on
+// content-length rejections. It returns the backend event channel and the
+// estimated input tokens for the payload that was ultimately sent.
 //
 // The returned error preserves the underlying *backend.HTTPError (or transport
 // error), so callers can forward the upstream status to the client exactly as
@@ -122,11 +142,18 @@ func (s *Server) completeWithSizeRecovery(
 	p sizeRecoveryParams,
 ) (<-chan streaming.KiroEvent, int, error) {
 	reserveTokens := p.ReserveTokens
+	enablePromptCaching := s.config.PromptCaching
 	if s.cache != nil {
-		if info := s.cache.Get(p.ModelID); info != nil && info.MaxOutputTokens > 0 && reserveTokens > info.MaxOutputTokens {
-			reserveTokens = info.MaxOutputTokens
+		if info := s.cache.Get(p.ModelID); info != nil {
+			if info.MaxOutputTokens > 0 && reserveTokens > info.MaxOutputTokens {
+				reserveTokens = info.MaxOutputTokens
+			}
+			if info.PromptCaching != nil && !info.PromptCaching.SupportsPromptCaching {
+				enablePromptCaching = false
+			}
 		}
 	}
+	suppressAdditional := s.cache != nil && !s.cache.SupportsAdditionalFields(p.ModelID)
 	budget := s.computeInputBudget(p.MaxInputTokens, reserveTokens)
 	maxAttempts := s.config.PayloadSizeMaxRetries + 1
 
@@ -171,16 +198,19 @@ func (s *Server) completeWithSizeRecovery(
 		}
 
 		payloadResult, err := converter.BuildKiroPayload(converter.BuildKiroPayloadOptions{
-			Messages:       messages,
-			SystemPrompt:   systemPrompt,
-			ModelID:        p.ModelID,
-			Tools:          p.Tools,
-			ConversationID: p.ConversationID,
-			ProfileARN:     p.ProfileARN,
-			InjectThinking: p.InjectThinking,
-			Thinking:       p.Thinking,
-			Effort:         p.Effort,
-			Cfg:            s.config,
+			Messages:                 messages,
+			SystemPrompt:             systemPrompt,
+			ModelID:                  p.ModelID,
+			Tools:                    p.Tools,
+			ToolChoice:               p.ToolChoice,
+			ConversationID:           p.ConversationID,
+			ProfileARN:               p.ProfileARN,
+			InjectThinking:           p.InjectThinking,
+			Thinking:                 p.Thinking,
+			Effort:                   p.Effort,
+			SuppressAdditionalFields: suppressAdditional,
+			EnablePromptCaching:      enablePromptCaching,
+			Cfg:                      s.config,
 		})
 		if err != nil {
 			return nil, 0, &payloadBuildError{err: err}
@@ -208,6 +238,26 @@ func (s *Server) completeWithSizeRecovery(
 		}
 
 		lastErr = err
+
+		// Retry immediately without consuming a size-recovery attempt when an
+		// older model rejects additionalModelRequestFields.
+		if isAdditionalFieldsUnsupportedError(err) && !suppressAdditional {
+			log.Warn().Str("model", p.ModelID).Msg("model rejected additionalModelRequestFields; caching as unsupported and retrying without it")
+			if s.cache != nil {
+				s.cache.MarkAdditionalFieldsUnsupported(p.ModelID)
+			}
+			suppressAdditional = true
+			attempt--
+			continue
+		}
+
+		// Retry once without cachePoint if upstream rejects prompt caching.
+		if isCachePointUnsupportedError(err) && enablePromptCaching {
+			log.Warn().Str("model", p.ModelID).Msg("model rejected cachePoint; retrying without prompt caching")
+			enablePromptCaching = false
+			attempt--
+			continue
+		}
 
 		// Only retry on content-length rejections, and only if attempts remain.
 		if !isContentLengthError(err) || attempt == maxAttempts-1 {

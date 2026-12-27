@@ -57,10 +57,30 @@ func TestParseUpdate_ToolCallUpdate(t *testing.T) {
 	}
 }
 
-// Unhandled variants (e.g. agent_thought_chunk, plan) are skipped, not errored,
+func TestParseUpdate_AgentThoughtAndUsage(t *testing.T) {
+	v, err := ParseUpdate(json.RawMessage(`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}`))
+	if err != nil {
+		t.Fatalf("ParseUpdate error: %v", err)
+	}
+	thought, ok := v.(*AgentThoughtChunk)
+	if !ok || thought.Content.Text != "thinking" {
+		t.Fatalf("expected *AgentThoughtChunk with text 'thinking', got %#v", v)
+	}
+
+	v, err = ParseUpdate(json.RawMessage(`{"sessionUpdate":"usage_update","used":500,"size":1000,"credits":0.5}`))
+	if err != nil {
+		t.Fatalf("ParseUpdate error: %v", err)
+	}
+	usage, ok := v.(*UsageUpdate)
+	if !ok || usage.resolvedCredits() != 0.5 || usage.resolvedContextPct() != 0.5 {
+		t.Fatalf("unexpected *UsageUpdate: %#v", v)
+	}
+}
+
+// Unhandled variants (e.g. plan, future additions) are skipped, not errored,
 // so future ACP additions don't break the stream.
 func TestParseUpdate_UnhandledVariantSkipped(t *testing.T) {
-	raw := json.RawMessage(`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}`)
+	raw := json.RawMessage(`{"sessionUpdate":"future_unknown_variant","payload":{}}`)
 	v, err := ParseUpdate(raw)
 	if err != nil {
 		t.Fatalf("ParseUpdate error: %v", err)

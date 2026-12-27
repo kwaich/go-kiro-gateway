@@ -13,11 +13,11 @@
 //	response.output_text.delta*
 //	response.output_text.done
 //	response.output_item.done        (message)
-//	response.output_item.added       (function_call, per tool)
-//	response.function_call_arguments.delta*
-//	response.function_call_arguments.done
-//	response.output_item.done        (function_call)
-//	response.completed
+//	response.output_item.added       (function_call or custom_tool_call, per tool)
+//	response.function_call_arguments.delta* / response.custom_tool_call_input.delta
+//	response.function_call_arguments.done / response.custom_tool_call_input.done
+//	response.output_item.done        (function_call or custom_tool_call)
+//	response.completed               (includes url_citation annotations from web links)
 //
 // BuildResponsesResponse constructs the complete non-streaming JSON object
 // from a CollectedResponse.
@@ -182,6 +182,7 @@ func StreamToResponses(w http.ResponseWriter, events <-chan KiroEvent, opts Resp
 		contextUsagePct     float64
 		usageCredits        *float64
 		toolCallsFromStream []ToolCallInfo
+		webLinks            []parser.WebLink
 
 		// Streaming lifecycle for the message output item.
 		messageItemIndex = -1
@@ -389,6 +390,9 @@ func StreamToResponses(w http.ResponseWriter, events <-chan KiroEvent, opts Resp
 				usageCredits = &credits
 			}
 
+		case EventTypeWebLinks:
+			webLinks = append(webLinks, event.WebLinks...)
+
 		case EventTypeError:
 			log.Error().Err(event.Error).Msg("Kiro API error during Responses API streaming — sending clean termination")
 			// Close any open message item.
@@ -413,7 +417,7 @@ func StreamToResponses(w http.ResponseWriter, events <-chan KiroEvent, opts Resp
 						"id":      messageItemID,
 						"role":    "assistant",
 						"status":  "completed",
-						"content": buildOutputContentArray(fullContent.String() + fmt.Sprintf("\n\n[Gateway error: %v]", event.Error)),
+						"content": buildOutputContentArray(fullContent.String()+fmt.Sprintf("\n\n[Gateway error: %v]", event.Error), webLinks),
 					},
 				})
 			}
@@ -523,7 +527,7 @@ func StreamToResponses(w http.ResponseWriter, events <-chan KiroEvent, opts Resp
 				"id":      messageItemID,
 				"role":    "assistant",
 				"status":  "completed",
-				"content": buildOutputContentArray(contentStr),
+				"content": buildOutputContentArray(contentStr, webLinks),
 			},
 		})
 	}
@@ -541,6 +545,7 @@ func StreamToResponses(w http.ResponseWriter, events <-chan KiroEvent, opts Resp
 		messageItemID,
 		opts.CustomToolNames,
 		toolCallItemIDs,
+		webLinks,
 	)
 
 	usage := map[string]any{
@@ -610,7 +615,7 @@ func BuildResponsesResponse(resp *CollectedResponse, opts ResponsesNonStreamOpti
 			Role:   "assistant",
 			Status: "completed",
 			Content: []models.OutputContent{
-				{Type: "output_text", Text: resp.Content},
+				{Type: "output_text", Text: resp.Content, Annotations: buildURLCitationAnnotations(resp.WebLinks)},
 			},
 		})
 	}
@@ -668,14 +673,37 @@ func BuildResponsesResponse(resp *CollectedResponse, opts ResponsesNonStreamOpti
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+// buildURLCitationAnnotations converts Kiro supplementary web links into
+// Responses API url_citation annotations.
+func buildURLCitationAnnotations(links []parser.WebLink) []any {
+	if len(links) == 0 {
+		return []any{}
+	}
+	annotations := make([]any, 0, len(links))
+	for _, l := range links {
+		if l.URL == "" {
+			continue
+		}
+		ann := map[string]any{
+			"type": "url_citation",
+			"url":  l.URL,
+		}
+		if l.Title != "" {
+			ann["title"] = l.Title
+		}
+		annotations = append(annotations, ann)
+	}
+	return annotations
+}
+
 // buildOutputContentArray constructs the content field for a completed message
 // output item.
-func buildOutputContentArray(text string) []map[string]any {
+func buildOutputContentArray(text string, links []parser.WebLink) []map[string]any {
 	if text == "" {
 		return []map[string]any{}
 	}
 	return []map[string]any{
-		{"type": "output_text", "text": text, "annotations": []any{}},
+		{"type": "output_text", "text": text, "annotations": buildURLCitationAnnotations(links)},
 	}
 }
 
@@ -688,6 +716,7 @@ func buildFinalOutputItems(
 	messageItemID string,
 	customToolNames map[string]bool,
 	toolCallItemIDs map[string]string,
+	webLinks []parser.WebLink,
 ) []map[string]any {
 	var items []map[string]any
 
@@ -711,7 +740,7 @@ func buildFinalOutputItems(
 			"id":      id,
 			"role":    "assistant",
 			"status":  "completed",
-			"content": buildOutputContentArray(textContent),
+			"content": buildOutputContentArray(textContent, webLinks),
 		})
 	}
 

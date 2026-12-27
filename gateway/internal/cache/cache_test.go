@@ -464,3 +464,41 @@ func TestConcurrentAddHiddenModel(t *testing.T) {
 		t.Error("hidden model should exist after concurrent adds")
 	}
 }
+
+func TestUpdate_PreservesHiddenModels(t *testing.T) {
+	c := NewWithDefault(time.Hour, 200000)
+	c.AddHiddenModel("claude-3.7-sonnet", "CLAUDE_3_7_SONNET_V1")
+
+	c.Update([]models.ModelInfo{
+		{ModelID: "claude-sonnet-4.5", MaxInputTokens: 200000, DisplayName: "claude-sonnet-4.5"},
+	})
+
+	if !c.IsValidModel("claude-3.7-sonnet") {
+		t.Error("expected hidden model to survive cache Update")
+	}
+	if !c.IsValidModel("claude-sonnet-4.5") {
+		t.Error("expected refreshed model to exist in cache")
+	}
+	if c.Get("CLAUDE_3_7_SONNET_V1") == nil {
+		t.Error("expected hidden model alias lookup to survive cache Update")
+	}
+}
+
+func TestAdditionalFieldsSupport_DirectAndAliased(t *testing.T) {
+	c := NewWithDefault(time.Hour, 200000)
+	c.AddHiddenModel("claude-3.7-sonnet", "CLAUDE_3_7_SONNET_V1")
+
+	if !c.SupportsAdditionalFields("claude-3.7-sonnet") {
+		t.Fatal("expected default SupportsAdditionalFields to be true")
+	}
+	c.MarkAdditionalFieldsUnsupported("CLAUDE_3_7_SONNET_V1")
+	if c.SupportsAdditionalFields("CLAUDE_3_7_SONNET_V1") {
+		t.Error("expected internal ID to be marked unsupported")
+	}
+	if c.SupportsAdditionalFields("claude-3.7-sonnet") {
+		t.Error("expected display name alias to be marked unsupported")
+	}
+	if !c.SupportsAdditionalFields("claude-sonnet-5.5") {
+		t.Error("expected unrelated model to remain supported")
+	}
+}

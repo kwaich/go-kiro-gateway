@@ -85,3 +85,42 @@ func TestWebSearchRoute_SetsDeadline(t *testing.T) {
 		t.Fatalf("deadline in %v, want within 20s", left)
 	}
 }
+
+type mockMCPBackend struct {
+	mockSearchBackend
+	tools   []backendpkg.MCPTool
+	listErr error
+}
+
+func (m *mockMCPBackend) ListMCPTools(_ context.Context, _, _ string) ([]backendpkg.MCPTool, error) {
+	return m.tools, m.listErr
+}
+
+func TestMCPToolsRoute(t *testing.T) {
+	b := &mockMCPBackend{
+		tools: []backendpkg.MCPTool{{Name: "web_search"}},
+	}
+	modelCache := cache.New(time.Hour)
+	srv := server.New(&config.Config{ProxyAPIKey: "test-key"}, &mockAuthManager{}, modelCache,
+		resolver.New(modelCache, resolver.Config{}), b, debug.NewDebugLogger("off", ""), truncation.NewState())
+
+	// GET /v1/mcp/tools
+	req := httptest.NewRequest(http.MethodGet, "/v1/mcp/tools", nil)
+	req.Header.Set("Authorization", "Bearer test-key")
+	rr := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "web_search") {
+		t.Fatalf("GET /v1/mcp/tools = %d %s", rr.Code, rr.Body.String())
+	}
+
+	// ACP backend returns 501
+	acpSrv := server.New(&config.Config{ProxyAPIKey: "test-key"}, &mockAuthManager{}, modelCache,
+		resolver.New(modelCache, resolver.Config{}), &mockStreamingClient{}, debug.NewDebugLogger("off", ""), truncation.NewState())
+	req = httptest.NewRequest(http.MethodGet, "/v1/mcp/tools", nil)
+	req.Header.Set("Authorization", "Bearer test-key")
+	rr = httptest.NewRecorder()
+	acpSrv.Router().ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotImplemented {
+		t.Errorf("GET /v1/mcp/tools on ACP = %d, want 501", rr.Code)
+	}
+}

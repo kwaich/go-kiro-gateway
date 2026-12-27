@@ -5,9 +5,8 @@
 //	POST /v1/responses — OpenAI Responses API endpoint
 //
 // The handler is a method on Server so it has access to all injected
-// dependencies. Its structure mirrors handleChatCompletions exactly:
-// parse → validate → convert → build payload → complete with size recovery →
-// stream or collect. The only differences are the input/output data shapes.
+// dependencies. Its structure mirrors handleChatCompletions: parse → validate
+// → convert → build payload → completeWithOptionalWebSearch → stream or collect.
 package server
 
 import (
@@ -19,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 
 	backendpkg "github.com/chasedputnam/go-kiro-gateway/gateway/internal/backend"
@@ -130,14 +128,18 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	resolution := s.resolver.Resolve(req.Model)
 	modelID := resolution.InternalID
 
-	// Generate conversation ID.
-	conversationID := uuid.New().String()
+	// Derive a stable conversation ID from explicit header, previous_response_id, or prefix.
+	explicitID := r.Header.Get("X-Kiro-Conversation-Id")
+	if explicitID == "" {
+		explicitID = req.PreviousResponseID
+	}
+	conversationID := deriveConversationID(explicitID, converted.SystemPrompt, converted.Messages)
 
 	// Determine profile ARN.
 	profileARN := s.auth.ProfileARN()
 
 	// Fast-fail tool-name limit validation before tokenizing and building the
-	// actual — possibly history-trimmed — payload inside completeWithSizeRecovery.
+	// actual — possibly history-trimmed — payload inside completeWithOptionalWebSearch.
 	if err := converter.ValidateToolNames(converted.Tools); err != nil {
 		log.Error().Err(err).Msg("Payload build error")
 		w.Header().Set("Content-Type", "application/json")
@@ -170,10 +172,11 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	defer cancelStream()
 
 	// Build the payload within an input-token budget and send it.
-	events, inputTokens, err := s.completeWithSizeRecovery(streamCtx, sizeRecoveryParams{
+	events, inputTokens, err := s.completeWithOptionalWebSearch(streamCtx, sizeRecoveryParams{
 		Messages:       converted.Messages,
 		SystemPrompt:   converted.SystemPrompt,
 		Tools:          converted.Tools,
+		ToolChoice:     converted.ToolChoice,
 		ModelID:        modelID,
 		ConversationID: conversationID,
 		ProfileARN:     profileARN,
@@ -185,7 +188,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		StreamOpts:     streamOpts,
 		MaxInputTokens: maxInputTokens,
 		ReserveTokens:  reserveTokens,
-	})
+	}, converted.HasServerWebSearch)
 	// Release converted request structures before streaming begins.
 	converted = nil
 	if err != nil {

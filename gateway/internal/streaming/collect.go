@@ -45,6 +45,12 @@ type CollectedResponse struct {
 	// Credits is the credit usage from the Kiro API, or nil if not reported.
 	Credits *float64
 
+	// WebLinks collects supplementary web links / citations from the stream.
+	WebLinks []parser.WebLink
+
+	// CodeReferences collects open-source reference matches from the stream.
+	CodeReferences []parser.CodeReference
+
 	// Err records an upstream error event that ended the stream early, so
 	// callers can return an error instead of an empty success response.
 	Err error
@@ -89,6 +95,12 @@ func CollectFullResponse(events <-chan KiroEvent) *CollectedResponse {
 				credits := event.Usage.Credits
 				resp.Credits = &credits
 			}
+
+		case EventTypeWebLinks:
+			resp.WebLinks = append(resp.WebLinks, event.WebLinks...)
+
+		case EventTypeCodeReference:
+			resp.CodeReferences = append(resp.CodeReferences, event.CodeReferences...)
 
 		case EventTypeError:
 			// Populate any partial content accumulated so far, record the error, and stop.

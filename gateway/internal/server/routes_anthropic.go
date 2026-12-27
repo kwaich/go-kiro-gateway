@@ -1,7 +1,8 @@
 // Package server — Anthropic API route handlers.
 //
-// This file implements the Anthropic-compatible endpoint:
-//   - POST /v1/messages — messages API (streaming + non-streaming)
+// This file implements the Anthropic-compatible endpoints:
+//   - POST /v1/messages              — messages API (streaming + non-streaming)
+//   - POST /v1/messages/count_tokens — local input token estimation
 //
 // Handlers are methods on the Server struct so they have access to all
 // injected dependencies (resolver, converter, HTTP client, etc.).
@@ -15,7 +16,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 
 	backendpkg "github.com/chasedputnam/go-kiro-gateway/gateway/internal/backend"
@@ -23,8 +23,66 @@ import (
 	gwerrors "github.com/chasedputnam/go-kiro-gateway/gateway/internal/errors"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/models"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/streaming"
+	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/tokenizer"
 	"github.com/chasedputnam/go-kiro-gateway/gateway/internal/truncation"
 )
+
+// ---------------------------------------------------------------------------
+// POST /v1/messages/count_tokens
+// ---------------------------------------------------------------------------
+
+// handleCountTokens estimates input tokens for an Anthropic Messages payload
+// using the gateway's tokenizer without calling the upstream Kiro API.
+func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
+	body, err := s.readRequestBody(w, r)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			w.Write(gwerrors.AnthropicErrorResponse("Request body too large", "invalid_request_error"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write(gwerrors.AnthropicErrorResponse("Failed to read request body", "invalid_request_error"))
+		return
+	}
+
+	var req models.AnthropicMessagesRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		w.Write(gwerrors.AnthropicValidationError(fmt.Sprintf("Invalid JSON: %v", err)))
+		return
+	}
+	if req.Model == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		w.Write(gwerrors.AnthropicValidationError("model: field required"))
+		return
+	}
+	if len(req.Messages) == 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		w.Write(gwerrors.AnthropicValidationError("messages: field required and must not be empty"))
+		return
+	}
+
+	converted, err := converter.ConvertAnthropicRequest(req, s.config)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write(gwerrors.AnthropicErrorResponse(err.Error(), "invalid_request_error"))
+		return
+	}
+
+	inputTokens := tokenizer.ApplyClaudeCorrectionFactor(tokenizer.CountTokens(converted.SystemPrompt)) +
+		tokenizer.CountMessageTokens(converted.Messages) +
+		tokenizer.CountToolsTokens(converted.Tools)
+
+	writeJSON(w, http.StatusOK, map[string]int{"input_tokens": inputTokens})
+}
 
 // ---------------------------------------------------------------------------
 // POST /v1/messages
@@ -95,15 +153,6 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		req.Messages = s.applyAnthropicTruncationRecovery(req.Messages)
 	}
 
-	// Generate conversation ID.
-	conversationID := uuid.New().String()
-
-	// Determine profile ARN.
-	profileARN := ""
-	//if s.auth.AuthType() == auth.AuthTypeKiroDesktop {
-	profileARN = s.auth.ProfileARN()
-	//}
-
 	// Convert to unified format, then build Kiro payload.
 	// Two-step conversion so we can estimate input tokens from the unified messages.
 	converted, err := converter.ConvertAnthropicRequest(req, s.config)
@@ -115,6 +164,12 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		s.debugLogger.FlushOnError(http.StatusBadRequest, err.Error())
 		return
 	}
+
+	// Derive a stable conversation ID for multi-turn continuity / caching.
+	conversationID := deriveConversationID(r.Header.Get("X-Kiro-Conversation-Id"), converted.SystemPrompt, converted.Messages)
+
+	// Determine profile ARN.
+	profileARN := s.auth.ProfileARN()
 
 	// Convert thinking config if provided.
 	var thinkingConfig *converter.ThinkingConfig
@@ -135,7 +190,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Fast-fail tool-name limit validation before tokenizing and building the
-	// actual — possibly history-trimmed — payload inside completeWithSizeRecovery.
+	// actual — possibly history-trimmed — payload inside completeWithOptionalWebSearch.
 	if err := converter.ValidateToolNames(converted.Tools); err != nil {
 		log.Error().Err(err).Msg("Payload build error")
 		w.Header().Set("Content-Type", "application/json")
@@ -159,10 +214,11 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	// Build the payload within an input-token budget and send it: trims oldest
 	// history proactively and retries on CONTENT_LENGTH_EXCEEDS_THRESHOLD.
-	events, inputTokens, err := s.completeWithSizeRecovery(streamCtx, sizeRecoveryParams{
+	events, inputTokens, err := s.completeWithOptionalWebSearch(streamCtx, sizeRecoveryParams{
 		Messages:       converted.Messages,
 		SystemPrompt:   converted.SystemPrompt,
 		Tools:          converted.Tools,
+		ToolChoice:     converted.ToolChoice,
 		ModelID:        modelID,
 		ConversationID: conversationID,
 		ProfileARN:     profileARN,
@@ -175,7 +231,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		StreamOpts:     streamOpts,
 		MaxInputTokens: maxInputTokens,
 		ReserveTokens:  reserveTokens,
-	})
+	}, converted.HasServerWebSearch)
 	// Release converted request structures before streaming begins.
 	converted = nil
 	if err != nil {
@@ -222,7 +278,7 @@ func (s *Server) writeAnthropicUpstreamError(w http.ResponseWriter, err error, s
 
 // handleAnthropicStreaming streams the given Kiro events to the client in
 // Anthropic SSE format. The upstream request has already been sent by
-// completeWithSizeRecovery.
+// completeWithOptionalWebSearch.
 func (s *Server) handleAnthropicStreaming(
 	w http.ResponseWriter,
 	events <-chan streaming.KiroEvent,
@@ -263,7 +319,7 @@ func (s *Server) handleAnthropicStreaming(
 
 // handleAnthropicNonStreaming collects the given Kiro events into a single
 // Anthropic response. The upstream request has already been sent by
-// completeWithSizeRecovery.
+// completeWithOptionalWebSearch.
 func (s *Server) handleAnthropicNonStreaming(
 	w http.ResponseWriter,
 	events <-chan streaming.KiroEvent,
